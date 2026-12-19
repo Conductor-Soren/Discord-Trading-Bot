@@ -1,3 +1,3 @@
-from trading_bot.games.pokemon.module import PokemonModule
+from trading_bot.games.pokemon.catalog import build_pokemon_modules
 
-__all__ = ["PokemonModule"]
+__all__ = ["build_pokemon_modules"]

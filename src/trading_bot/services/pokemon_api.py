@@ -1,0 +1,100 @@
+from __future__ import annotations
+
+import json
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+
+import aiohttp
+
+logger = logging.getLogger(__name__)
+BASE_URL = "https://pokeapi.co/api/v2"
+CACHE_TTL = timedelta(days=30)
+
+
+class PokemonAPI:
+    """PokéAPI client with a persistent SQLite cache."""
+
+    def __init__(self, database):
+        self.database = database
+        self._session: aiohttp.ClientSession | None = None
+
+    async def close(self):
+        if self._session and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    async def _get_session(self):
+        if self._session is None or self._session.closed:
+            timeout = aiohttp.ClientTimeout(total=15)
+            self._session = aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "CommunityTradingBot/0.4"})
+        return self._session
+
+    async def _cached_json(self, key: str, url: str) -> dict:
+        async with self.database.lock:
+            cursor = await self.database.connection.execute(
+                "SELECT payload, fetched_at FROM pokemon_api_cache WHERE cache_key = ?", (key,)
+            )
+            row = await cursor.fetchone()
+        if row:
+            try:
+                fetched = datetime.fromisoformat(row["fetched_at"])
+                if datetime.now(timezone.utc) - fetched < CACHE_TTL:
+                    return json.loads(row["payload"])
+            except (ValueError, TypeError, json.JSONDecodeError):
+                pass
+        session = await self._get_session()
+        try:
+            async with session.get(url) as response:
+                if response.status == 404:
+                    raise ValueError("That Pokémon isn't in this game's configured Pokédex.")
+                response.raise_for_status()
+                payload = await response.json()
+        except (aiohttp.ClientError, TimeoutError) as exc:
+            logger.warning("PokéAPI request failed for %s: %s", url, exc)
+            if row:
+                return json.loads(row["payload"])
+            raise ValueError("Pokémon data is temporarily unavailable. Please try again later.") from exc
+        async with self.database.lock:
+            await self.database.connection.execute(
+                "INSERT INTO pokemon_api_cache(cache_key, payload, fetched_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(cache_key) DO UPDATE SET payload=excluded.payload, fetched_at=excluded.fetched_at",
+                (key, json.dumps(payload), datetime.now(timezone.utc).isoformat()),
+            )
+            await self.database.connection.commit()
+        return payload
+
+    async def resolve(self, pokedex_ids: tuple[int, ...], query: str) -> dict:
+        entries = []
+        for pokedex_id in pokedex_ids:
+            dex = await self._cached_json(f"pokedex:{pokedex_id}", f"{BASE_URL}/pokedex/{pokedex_id}/")
+            entries.extend(dex.get("pokemon_entries", []))
+        normalized = re.sub(r"[^a-z0-9]", "", query.lower())
+        if query.isdigit():
+            number = int(query)
+            matches = [e for e in entries if int(e["entry_number"]) == number]
+        else:
+            matches = [e for e in entries if re.sub(r"[^a-z0-9]", "", e["pokemon_species"]["name"].lower()) == normalized]
+            if not matches:
+                matches = [e for e in entries if normalized in re.sub(r"[^a-z0-9]", "", e["pokemon_species"]["name"].lower())]
+        if not matches:
+            raise ValueError(f"Couldn't find '{query}' in this game's configured Pokédex.")
+        unique = {(e["pokemon_species"]["name"], int(e["entry_number"])): e for e in matches}
+        if len(unique) > 1:
+            choices = ", ".join(f"#{e['entry_number']} {e['pokemon_species']['name'].replace('-', ' ').title()}" for e in list(unique.values())[:5])
+            raise ValueError(f"That name matches multiple Pokédex entries. Try a number: {choices}")
+        entry = next(iter(unique.values()))
+        species = entry["pokemon_species"]["name"]
+        pokemon = await self._cached_json(f"pokemon:{species}", f"{BASE_URL}/pokemon/{species}/")
+        sprites = pokemon.get("sprites") or {}
+        artwork = (sprites.get("other") or {}).get("official-artwork") or {}
+        image_url = artwork.get("front_default") or sprites.get("front_default")
+        return {
+            "species": species.replace("-", " ").title(),
+            "species_slug": species,
+            "dex_number": int(entry["entry_number"]),
+            "national_dex_number": int(pokemon.get("id", 0)) or None,
+            "image_url": image_url,
+            "types": [x["type"]["name"].title() for x in pokemon.get("types", [])],
+            "pokemon_api_id": pokemon.get("id"),
+        }

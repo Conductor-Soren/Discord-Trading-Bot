@@ -6,7 +6,8 @@ from discord.ext import commands
 from trading_bot.config import load_settings
 from trading_bot.database import Database
 from trading_bot.games import GameRegistry
-from trading_bot.games.pokemon import PokemonModule
+from trading_bot.games.pokemon import build_pokemon_modules
+from trading_bot.services.pokemon_api import PokemonAPI
 from trading_bot.logging_config import configure_logging
 
 logger = logging.getLogger(__name__)
@@ -19,7 +20,9 @@ class TradingBot(commands.Bot):
         self.database = database
         self.guild_id = guild_id
         self.games = GameRegistry()
-        self.games.register(PokemonModule())
+        self.pokemon_api = PokemonAPI(database)
+        for module in build_pokemon_modules(self.pokemon_api):
+            self.games.register(module)
 
     async def setup_hook(self) -> None:
         await self.database.connect()
@@ -27,6 +30,7 @@ class TradingBot(commands.Bot):
         logger.info("Database initialized.")
 
         await self.load_extension("trading_bot.extensions.general")
+        await self.load_extension("trading_bot.extensions.trade")
 
         guild = discord.Object(id=self.guild_id)
         self.tree.copy_global_to(guild=guild)
@@ -34,6 +38,7 @@ class TradingBot(commands.Bot):
         logger.info("Synchronized %s guild slash command(s).", len(synced))
 
     async def close(self) -> None:
+        await self.pokemon_api.close()
         await self.database.close()
         await super().close()
 

@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS listings (
     ),
     title TEXT,
     description TEXT,
+    discord_channel_id INTEGER,
     discord_message_id INTEGER,
     discord_thread_id INTEGER,
     expires_at TEXT,
@@ -49,6 +50,8 @@ CREATE TABLE IF NOT EXISTS offers (
     id TEXT PRIMARY KEY,
     listing_id TEXT NOT NULL,
     offeror_id INTEGER NOT NULL,
+    target_id INTEGER,
+    parent_offer_id TEXT,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (
         status IN ('pending', 'accepted', 'declined', 'withdrawn', 'countered', 'cancelled')
     ),
@@ -123,3 +126,10 @@ CREATE INDEX IF NOT EXISTS idx_offers_listing_status
     ON offers(listing_id, status);
 CREATE INDEX IF NOT EXISTS idx_trades_status
     ON trades(status);
+
+
+CREATE TABLE IF NOT EXISTS pokemon_api_cache (
+    cache_key TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    fetched_at TEXT NOT NULL
+);
