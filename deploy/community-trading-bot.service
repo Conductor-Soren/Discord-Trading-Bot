@@ -1,0 +1,17 @@
+[Unit]
+Description=Community Trading Discord Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=soren
+WorkingDirectory=/home/soren/community-trading-bot
+EnvironmentFile=/home/soren/community-trading-bot/.env
+ExecStart=/home/soren/community-trading-bot/.venv/bin/python -m trading_bot
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
