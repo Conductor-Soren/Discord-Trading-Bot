@@ -321,3 +321,136 @@ class ListingService:
                 (owner_id, limit),
             )
             return [dict(row) for row in await cursor.fetchall()]
+
+    async def create_giveaway(self, listing_id: str, entries_close_at: datetime) -> None:
+        async with self.database.lock:
+            await self.connection.execute(
+                "INSERT INTO giveaways (listing_id, entries_close_at, status) VALUES (?, ?, 'accepting')",
+                (listing_id, entries_close_at.astimezone(timezone.utc).isoformat()),
+            )
+            await self.connection.commit()
+
+    async def enter_giveaway(self, listing_id: str, user_id: int, username: str) -> tuple[bool, int]:
+        async with self.database.lock:
+            await self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = await self.connection.execute(
+                    "SELECT g.status, g.entries_close_at, l.owner_id FROM giveaways g "
+                    "JOIN listings l ON l.id = g.listing_id WHERE g.listing_id = ?", (listing_id,)
+                )
+                giveaway = await cursor.fetchone()
+                if giveaway is None or giveaway["status"] != "accepting":
+                    raise ValueError("This giveaway is no longer accepting entries.")
+                if datetime.fromisoformat(giveaway["entries_close_at"]) <= datetime.now(timezone.utc):
+                    raise ValueError("The entry period has ended.")
+                if int(giveaway["owner_id"]) == user_id:
+                    raise ValueError("The host cannot enter their own giveaway.")
+                await self.connection.execute(
+                    "INSERT INTO users (discord_user_id, username) VALUES (?, ?) "
+                    "ON CONFLICT(discord_user_id) DO UPDATE SET username=excluded.username",
+                    (user_id, username),
+                )
+                cursor = await self.connection.execute(
+                    "INSERT OR IGNORE INTO giveaway_entries (listing_id, user_id) VALUES (?, ?)",
+                    (listing_id, user_id),
+                )
+                inserted = cursor.rowcount > 0
+                cursor = await self.connection.execute(
+                    "SELECT COUNT(*) FROM giveaway_entries WHERE listing_id = ? AND excluded = 0",
+                    (listing_id,),
+                )
+                count = int((await cursor.fetchone())[0])
+                await self.connection.commit()
+                return inserted, count
+            except Exception:
+                await self.connection.rollback()
+                raise
+
+    async def draw_giveaway_winner(self, listing_id: str, redraw: bool = False) -> dict | None:
+        import secrets
+        async with self.database.lock:
+            await self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = await self.connection.execute(
+                    "SELECT status, entries_close_at, current_winner_id FROM giveaways WHERE listing_id = ?",
+                    (listing_id,),
+                )
+                giveaway = await cursor.fetchone()
+                if giveaway is None or giveaway["status"] == "claimed" or giveaway["status"] == "closed":
+                    raise ValueError("This giveaway is no longer active.")
+                now = datetime.now(timezone.utc)
+                if not redraw and datetime.fromisoformat(giveaway["entries_close_at"]) > now:
+                    raise ValueError("The entry period has not ended yet.")
+                if redraw and giveaway["status"] != "awaiting_claim":
+                    raise ValueError("There is no winner awaiting a redraw.")
+                if redraw and giveaway["current_winner_id"] is not None:
+                    await self.connection.execute(
+                        "UPDATE giveaway_entries SET excluded = 1 WHERE listing_id = ? AND user_id = ?",
+                        (listing_id, giveaway["current_winner_id"]),
+                    )
+                    await self.connection.execute(
+                        "UPDATE giveaway_draws SET outcome = 'redrawn' WHERE listing_id = ? AND winner_id = ? AND outcome = 'pending'",
+                        (listing_id, giveaway["current_winner_id"]),
+                    )
+                cursor = await self.connection.execute(
+                    "SELECT user_id FROM giveaway_entries WHERE listing_id = ? AND excluded = 0 ORDER BY user_id",
+                    (listing_id,),
+                )
+                candidates = [int(row[0]) for row in await cursor.fetchall()]
+                if not candidates:
+                    await self.connection.execute(
+                        "UPDATE giveaways SET status = 'closed', current_winner_id = NULL WHERE listing_id = ?",
+                        (listing_id,),
+                    )
+                    await self.connection.commit()
+                    return None
+                winner_id = secrets.choice(candidates)
+                cursor = await self.connection.execute(
+                    "SELECT COALESCE(MAX(draw_number), 0) + 1 FROM giveaway_draws WHERE listing_id = ?",
+                    (listing_id,),
+                )
+                draw_number = int((await cursor.fetchone())[0])
+                deadline = now + timedelta(hours=48)
+                await self.connection.execute(
+                    "INSERT INTO giveaway_draws (listing_id, winner_id, draw_number) VALUES (?, ?, ?)",
+                    (listing_id, winner_id, draw_number),
+                )
+                await self.connection.execute(
+                    "UPDATE giveaways SET status = 'awaiting_claim', current_winner_id = ?, winner_deadline = ? WHERE listing_id = ?",
+                    (winner_id, deadline.isoformat(), listing_id),
+                )
+                await self.connection.commit()
+                return {"winner_id": winner_id, "draw_number": draw_number, "deadline": deadline}
+            except Exception:
+                await self.connection.rollback()
+                raise
+
+    async def claim_giveaway(self, listing_id: str, user_id: int) -> bool:
+        async with self.database.lock:
+            await self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                cursor = await self.connection.execute(
+                    "SELECT current_winner_id, winner_deadline, status FROM giveaways WHERE listing_id = ?",
+                    (listing_id,),
+                )
+                row = await cursor.fetchone()
+                if row is None or row["status"] != "awaiting_claim" or int(row["current_winner_id"] or 0) != user_id:
+                    raise ValueError("Only the currently selected winner can claim this giveaway.")
+                if datetime.fromisoformat(row["winner_deadline"]) < datetime.now(timezone.utc):
+                    raise ValueError("The winner response window has expired. Ask the host to redraw.")
+                await self.connection.execute(
+                    "UPDATE giveaways SET status = 'claimed' WHERE listing_id = ?", (listing_id,)
+                )
+                await self.connection.execute(
+                    "UPDATE giveaway_draws SET outcome = 'claimed' WHERE listing_id = ? AND winner_id = ? AND outcome = 'pending'",
+                    (listing_id, user_id),
+                )
+                await self.connection.execute(
+                    "UPDATE listings SET status = 'completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (listing_id,),
+                )
+                await self.connection.commit()
+                return True
+            except Exception:
+                await self.connection.rollback()
+                raise

@@ -64,6 +64,13 @@ class PokemonAPI:
             await self.database.connection.commit()
         return payload
 
+    async def pokedex_total(self, pokedex_id: int | str) -> int:
+        """Return the number of entries in a cached PokéAPI Pokédex resource."""
+        dex = await self._cached_json(
+            f"pokedex:{pokedex_id}", f"{BASE_URL}/pokedex/{pokedex_id}/"
+        )
+        return len(dex.get("pokemon_entries", []))
+
     async def resolve(self, pokedex_ids: tuple[int, ...], query: str) -> dict:
         entries = []
         for pokedex_id in pokedex_ids:
@@ -98,3 +105,58 @@ class PokemonAPI:
             "types": [x["type"]["name"].title() for x in pokemon.get("types", [])],
             "pokemon_api_id": pokemon.get("id"),
         }
+
+    async def resolve_many(self, pokedex_ids: tuple[int, ...], expression: str) -> list[dict]:
+        """Resolve comma-separated Pokédex numbers and inclusive ranges."""
+        entries_by_number: dict[int, dict] = {}
+        for pokedex_id in pokedex_ids:
+            dex = await self._cached_json(f"pokedex:{pokedex_id}", f"{BASE_URL}/pokedex/{pokedex_id}/")
+            for entry in dex.get("pokemon_entries", []):
+                entries_by_number.setdefault(int(entry["entry_number"]), entry)
+        requested: set[int] = set()
+        for token in expression.replace(" ", "").split(","):
+            if not token:
+                continue
+            if "-" in token:
+                parts = token.split("-")
+                if len(parts) != 2 or not all(part.isdigit() for part in parts):
+                    raise ValueError(f"Invalid range '{token}'. Use numbers such as 1-151,25,133.")
+                start, end = map(int, parts)
+                if start < 1 or end < start or end - start > 500:
+                    raise ValueError("Ranges must be ascending and contain no more than 501 numbers.")
+                requested.update(range(start, end + 1))
+            elif token.isdigit():
+                requested.add(int(token))
+            else:
+                raise ValueError(f"Invalid entry '{token}'. Use Pokédex numbers and ranges only.")
+        if not requested:
+            raise ValueError("Enter at least one Pokédex number or range.")
+        missing = sorted(number for number in requested if number not in entries_by_number)
+        if missing:
+            preview = ", ".join(str(number) for number in missing[:12])
+            suffix = "…" if len(missing) > 12 else ""
+            raise ValueError(f"These numbers aren't in the selected game's Pokédex: {preview}{suffix}")
+        results = []
+        for number in sorted(requested):
+            entry = entries_by_number[number]
+            species_entry = entry["pokemon_species"]
+            species = species_entry["name"]
+            # PokéAPI's pokemon_species URL ends with the National Dex number.
+            # Read it from the already-fetched Pokédex payload instead of making
+            # another /pokemon/{name}/ request for every entry in a bulk range.
+            species_url = species_entry.get("url", "").rstrip("/")
+            national_dex_text = species_url.rsplit("/", 1)[-1]
+            if not national_dex_text.isdigit():
+                raise ValueError(
+                    f"PokéAPI returned an invalid species identifier for {species}. "
+                    "Please try again later."
+                )
+            national_dex_number = int(national_dex_text)
+            results.append({
+                "species": species.replace("-", " ").title(),
+                "species_slug": species,
+                "dex_number": number,
+                "national_dex_number": national_dex_number,
+                "pokemon_api_id": national_dex_number,
+            })
+        return results

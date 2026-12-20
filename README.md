@@ -204,3 +204,74 @@ Administrators can choose how game-version listings are routed:
 - `/trade set-channel-mode mode:Separate channel for each game version` routes listings using each game's individual channel configuration. Configure these with `/trade set-channel`.
 
 Shared mode keeps each listing's selected game, game-specific embed color, and Pokémon lookup unchanged. Only the destination channel changes. The default for existing installations is separate mode so current channel configuration continues working until an administrator changes it.
+
+## Trading notifications and safety (0.5.0)
+
+Server staff can configure one optional notification role per listing type:
+
+- `/trade set-ping-role` with Trade, Giveaway, Open to offers, or Looking for.
+- `/trade remove-ping-role` removes that type's ping.
+
+For normal Trade listings, responders enter any Pokémon they are offering and select the Pokémon they want from the host's listed offering bundle. Both sides support multiple entries. Looking For responses remain restricted to the host's wishlist.
+
+Trade completion now requires both participants to run `/trade complete` with the listing's short ID. The original public listing is marked Completed and associated private threads are removed only after both confirmations.
+
+Either participant can use `/trade report-trade` with the listing ID and a reason to flag an active trade. Reports are stored in `trade_reports` and the trade is marked disputed for staff review. A staff-facing report dashboard and feedback/profile system are not included in this milestone.
+
+
+## Accepted trade workflow (0.5.1)
+
+When an offer is accepted, the private trade coordination thread contains a summary of the selected game version and both sides of the accepted exchange. Both participants use **Confirm / Complete Trade** to confirm completion. The first confirmation is recorded; the second marks the trade completed and removes the listing’s private threads while retaining the database history.
+
+The listing owner can use **Cancel Trade** to cancel the accepted trade attempt and reopen the original listing for new offers. The listing’s private management thread and negotiation history are retained, while the cancelled trade’s coordination thread is deleted. If either participant has already confirmed completion, cancellation is blocked and moderator review is required.
+
+## Phase 3 — User profiles
+
+Members can use `/user profile` to view their community profile, `/user edit` to set a description, `/user favorite` to set favorite Pokémon/game/type, and `/user visibility` to make the profile public or private. `/user feedback` and `/user badges` show received reviews and earned badges.
+
+Pokémon collection progress is managed separately with `/user collection-add`, `/user collection-remove`, and `/user collection`. Entries are self-reported, keyed to a supported Pokémon game, and can be marked registered or owned. The bot does not infer ownership or Pokédex completion from trades.
+
+
+### Bulk Pokémon collection registration (v0.6.1)
+
+Use `/user collection-add` with a selected game, a comma-separated list of Pokédex numbers/ranges, and a status. Examples:
+
+- `1-151` adds the selected game's Pokédex entries 1 through 151.
+- `1-151,25,133` adds a range plus individual entries.
+- `25,133,150` adds three individual entries.
+
+Numbers are validated against that game's configured PokéAPI Pokédex. A range may contain up to 501 numbers. Re-adding an existing entry updates its status details rather than creating a duplicate.
+
+**Living Dex form availability:** PokéAPI's Pokédex data does not reliably identify every form obtainable in each individual game. The bot does not currently infer per-game form availability from generation metadata. A reviewed game-by-game form availability dataset is required before Living Dex form requirements can be switched on.
+
+
+### Multiple Pokédexes and optional DLC (v0.6.2)
+
+Scarlet and Violet have separate collection targets for:
+- `paldea` — base-game Pokédex (default)
+- `kitakami` — The Teal Mask
+- `blueberry` — The Indigo Disk
+
+Run `/user collection-dexes` to list a game's Pokédex IDs. Use the `dex` option with `/user collection-add`, `/user collection`, and `/user collection-remove`. Omitting `dex` selects the base-game Pokédex. DLC targets are optional and never make base-game completion incomplete.
+
+The same species may appear in more than one regional Pokédex, and is tracked independently in each one. Existing collection records migrate into the `main` primary Pokédex bucket.
+
+
+## Pokémon game and Pokédex catalogue (v0.6.8)
+
+PokéExchange supports individual game versions across Generations I–IX. Use `/user collection-dexes` to see the regional Pokédexes available for a selected game, then use the `dex` option with `/user collection-add` and `/user collection-remove`. Game selection uses autocomplete; type part of a game title to find it.
+
+Regional subdivisions include Central/Coastal/Mountain Kalos, the four Alola island Pokédexes in Sun/Moon and Ultra Sun/Ultra Moon, and the Galar, Isle of Armor, and Crown Tundra Pokédexes in Sword/Shield. Scarlet/Violet retain Paldea, Kitakami, and Blueberry. DLC Pokédexes are optional. National Pokédexes are not included in completion totals.
+
+
+## PokéExchange Leaderboards (v0.7.0)
+
+Administrators can configure a dedicated leaderboard channel with
+`/trade set-leaderboard-channel channel:#leaderboards`. The bot maintains
+three Top 10 messages and refreshes them every 30 minutes:
+
+- Registered regional Pokédex completion (minimum 50 registered entries).
+- Successfully completed trades (both participants receive credit).
+- Average received trade rating (minimum five reviews).
+
+Administrators can force an update with `/trade update-leaderboards`.

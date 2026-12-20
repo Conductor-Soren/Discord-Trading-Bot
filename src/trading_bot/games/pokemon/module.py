@@ -15,6 +15,7 @@ class PokemonModule(GameModule):
         self.game_id = game_id
         self.display_name = display_name
         self.pokedex_ids = pokedex_ids
+        self.pokedexes = ()
         self.embed_color = color
         self.api = None
 

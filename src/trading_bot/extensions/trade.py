@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -77,7 +79,7 @@ def listing_embed(listing: dict, game_module, status: str | None = None) -> disc
     elif listing["listing_type"] == "open_offer":
         embed.add_field(name="Looking for", value="Open to reasonable offers", inline=False)
     elif listing["listing_type"] == "giveaway":
-        embed.add_field(name="Giveaway", value="Free to a community member", inline=False)
+        embed.add_field(name="Giveaway", value="Random draw • Enter before the deadline", inline=False)
     first_pokemon = next((x["data"] for x in listing["items"] if x["data"].get("image_url")), None)
     if first_pokemon:
         embed.set_thumbnail(url=first_pokemon["image_url"])
@@ -94,6 +96,33 @@ def listing_embed(listing: dict, game_module, status: str | None = None) -> disc
     elif current_status in {"closed", "expired"}:
         closed_label = "Withdrawn" if current_status == "closed" else "Expired"
         embed.add_field(name="Closed", value=closed_label, inline=True)
+    if listing.get("completed_trade"):
+        final_trade = listing["completed_trade"]
+        if final_trade.get("request_listing"):
+            mode_label = "Responder is touch trading" if final_trade.get("trade_mode") == "touch" else "Responder is keeping"
+            embed.add_field(
+                name=mode_label,
+                value="\n".join(f"• {item}" for item in final_trade["responder_items"]) or "No Pokémon recorded",
+                inline=False,
+            )
+            embed.add_field(
+                name="Responder",
+                value=f"<@{final_trade['responder_id']}>",
+                inline=False,
+            )
+        elif current_status == "completed":
+            embed.add_field(name="Final Agreed Trade", value="Both participants confirmed this exchange.", inline=False)
+            embed.add_field(
+                name=f"{final_trade['host_name']} gave",
+                value="\n".join(f"• {item}" for item in final_trade["host_gave"]) or "No items recorded",
+                inline=True,
+            )
+            embed.add_field(
+                name=f"{final_trade['other_name']} gave",
+                value="\n".join(f"• {item}" for item in final_trade["other_gave"]) or "No items recorded",
+                inline=True,
+            )
+            embed.add_field(name="Trade participants", value=f"<@{final_trade['host_id']}> ↔ <@{final_trade['other_id']}>", inline=False)
     embed.set_footer(text=f"Listing {listing_short_id(listing['id'])} • {kind} • {current_status.title()}")
     return embed
 
@@ -127,6 +156,9 @@ class ListingEditModal(discord.ui.Modal):
             days = int(self.expiry_input.value)
             if not 1 <= days <= 90:
                 raise ValueError("Expiration must be between 1 and 90 days.")
+            giveaway_hours = int(self.giveaway_hours_input.value) if self.giveaway_hours_input else None
+            if giveaway_hours is not None and not 1 <= giveaway_hours <= 720:
+                raise ValueError("Giveaway entry duration must be between 1 and 720 hours.")
         except (ValueError, TypeError) as exc:
             await interaction.response.send_message(f"Couldn't save the listing: {exc}", ephemeral=True)
             return
@@ -189,6 +221,12 @@ class ListingControls(discord.ui.View):
             await interaction.response.send_message("You cannot make an offer on your own listing.", ephemeral=True)
             return
         module = self.cog.bot.games.get(listing["game_id"])
+        if listing.get("listing_type") == "request":
+            await interaction.response.send_message(
+                "Are you offering these Pokémon permanently, or as a touch trade?",
+                ephemeral=True, view=RequestOfferModeView(self.cog, listing, module),
+            )
+            return
         await interaction.response.send_modal(OfferModal(self.cog, listing, module))
 
     async def manage_wishlist(self, interaction: discord.Interaction) -> None:
@@ -241,8 +279,24 @@ class WishlistManageView(discord.ui.View):
         await interaction.response.edit_message(content="Wishlist progress updated.", view=None)
 
 
+class RequestOfferModeView(discord.ui.View):
+    def __init__(self, cog: "Trade", listing: dict, game_module):
+        super().__init__(timeout=90)
+        self.cog = cog
+        self.listing = listing
+        self.game_module = game_module
+
+    @discord.ui.button(label="Keep", style=discord.ButtonStyle.success, emoji="📦")
+    async def keep(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(OfferModal(self.cog, self.listing, self.game_module, response_mode="keep"))
+
+    @discord.ui.button(label="Touch trade", style=discord.ButtonStyle.primary, emoji="🔄")
+    async def touch(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.send_modal(OfferModal(self.cog, self.listing, self.game_module, response_mode="touch"))
+
+
 class OfferModal(discord.ui.Modal):
-    def __init__(self, cog: "Trade", listing: dict, game_module, parent_offer_id: str | None = None):
+    def __init__(self, cog: "Trade", listing: dict, game_module, parent_offer_id: str | None = None, response_mode: str = "keep"):
         listing_type = listing.get("listing_type", "trade")
         title = "Submit a counteroffer" if parent_offer_id else {
             "trade": "Agree to trade terms", "giveaway": "Claim giveaway",
@@ -253,11 +307,15 @@ class OfferModal(discord.ui.Modal):
         self.listing = listing
         self.game_module = game_module
         self.parent_offer_id = parent_offer_id
+        self.response_mode = response_mode
         self.offering_input = None
         self.requesting_input = None
         if parent_offer_id:
             self.offering_input = discord.ui.TextInput(label="What are you offering? (one per line)", style=discord.TextStyle.paragraph, required=False, max_length=1000)
             self.requesting_input = discord.ui.TextInput(label="What do you want in return? (one per line)", style=discord.TextStyle.paragraph, required=False, max_length=1000)
+        elif listing_type == "trade":
+            self.offering_input = discord.ui.TextInput(label="What are you offering? (one per line)", placeholder="Any Pokémon you can offer", style=discord.TextStyle.paragraph, required=True, max_length=1000)
+            self.requesting_input = discord.ui.TextInput(label="Which listed Pokémon do you want?", placeholder="Only choose Pokémon from the host's listing", style=discord.TextStyle.paragraph, required=True, max_length=1000)
         elif listing_type in {"open_offer", "request"}:
             label = "What are you offering? (one per line)" if listing_type == "open_offer" else "Which wishlist Pokémon can you provide?"
             self.offering_input = discord.ui.TextInput(label=label, placeholder="Enter Pokédex numbers or names, one per line", style=discord.TextStyle.paragraph, required=True, max_length=1000)
@@ -280,6 +338,13 @@ class OfferModal(discord.ui.Modal):
                 invalid = [x for x in offering if x.get("dex_number") not in wanted]
                 if invalid:
                     raise ValueError("Choose only Pokémon from the host's wishlist.")
+            if self.listing.get("listing_type") == "trade" and not self.parent_offer_id:
+                allowed = {x["data"].get("dex_number") for x in self.listing.get("items", []) if x["side"] == "offering"}
+                invalid = [x for x in requesting if x.get("dex_number") not in allowed]
+                if invalid:
+                    raise ValueError("You can only request Pokémon included in the host's listing.")
+                if not offering or not requesting:
+                    raise ValueError("Choose at least one Pokémon to offer and one from the host's list to receive.")
         except (ValueError, TypeError) as exc:
             await interaction.response.send_message(f"Couldn't submit your response: {exc}", ephemeral=True)
             return
@@ -288,7 +353,7 @@ class OfferModal(discord.ui.Modal):
             offer = await self.cog.offers.create_offer(
                 listing_id=self.listing["id"], sender_id=interaction.user.id, sender_name=interaction.user.name,
                 offering=offering, requesting=requesting, message=self.message_input.value,
-                parent_offer_id=self.parent_offer_id,
+                parent_offer_id=self.parent_offer_id, trade_mode=self.response_mode,
             )
         except ValueError as exc:
             await interaction.followup.send(str(exc), ephemeral=True)
@@ -361,6 +426,84 @@ class OfferActionView(discord.ui.View):
         return callback
 
 
+class CancelAcceptedTradeView(discord.ui.View):
+    def __init__(self, cog: "Trade", trade_id: str, owner_id: int):
+        super().__init__(timeout=60)
+        self.cog = cog
+        self.trade_id = trade_id
+        self.owner_id = owner_id
+
+    @discord.ui.button(label="Yes, reopen listing", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Only the listing owner can reopen this listing.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            trade = await self.cog.offers.cancel_trade_and_reopen(self.trade_id, interaction.user.id)
+        except ValueError as exc:
+            await interaction.followup.send(str(exc), ephemeral=True)
+            return
+        listing = await self.cog.listings.get_listing(trade["listing_id"])
+        await self.cog.refresh_public_listing(listing, remove_controls=False, status="open")
+        await interaction.followup.send("Trade cancelled. The original listing is open again and can receive new offers.", ephemeral=True)
+        thread_id = trade.get("discord_thread_id")
+        if thread_id:
+            thread = self.cog.bot.get_channel(thread_id)
+            if thread is None:
+                try:
+                    thread = await self.cog.bot.fetch_channel(thread_id)
+                except discord.HTTPException:
+                    thread = None
+            if isinstance(thread, discord.Thread):
+                try:
+                    await thread.delete(reason="Accepted trade cancelled; listing reopened")
+                except discord.HTTPException:
+                    logger.exception("Could not delete cancelled trade thread %s", thread_id)
+
+    @discord.ui.button(label="Keep trade", style=discord.ButtonStyle.secondary)
+    async def keep(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.edit_message(content="The accepted trade remains active.", view=None)
+
+
+class AcceptedTradeView(discord.ui.View):
+    def __init__(self, cog: "Trade", trade_id: str, owner_id: int, offeror_id: int):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.trade_id = trade_id
+        self.owner_id = owner_id
+        self.offeror_id = offeror_id
+        self.complete.custom_id = f"accepted_trade:complete:{trade_id}"
+        self.cancel.custom_id = f"accepted_trade:cancel:{trade_id}"
+
+    @discord.ui.button(label="Confirm / Complete Trade", style=discord.ButtonStyle.success)
+    async def complete(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id not in {self.owner_id, self.offeror_id}:
+            await interaction.response.send_message("Only the two traders can confirm completion.", ephemeral=True)
+            return
+        await self.cog.confirm_trade_from_button(interaction, self.trade_id, self.owner_id, self.offeror_id)
+
+    @discord.ui.button(label="Cancel Trade", style=discord.ButtonStyle.danger)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Only the listing owner can cancel this accepted trade and reopen the listing.", ephemeral=True)
+            return
+        async with self.cog.bot.database.lock:
+            cursor = await self.cog.bot.database.connection.execute(
+                "SELECT COUNT(*) FROM trade_confirmations WHERE trade_id = ?", (self.trade_id,)
+            )
+            confirmed = int((await cursor.fetchone())[0])
+        if confirmed:
+            await interaction.response.send_message(
+                "A participant has already confirmed completion. Cancellation is locked; please ask a moderator to review the trade.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "Cancel this accepted trade and reopen the original listing for new offers?",
+            view=CancelAcceptedTradeView(self.cog, self.trade_id, self.owner_id), ephemeral=True
+        )
+
+
 class CloseConfirmationView(discord.ui.View):
     def __init__(self, cog: "Trade", listing_id: str, owner_id: int):
         super().__init__(timeout=60)
@@ -388,6 +531,217 @@ class CloseConfirmationView(discord.ui.View):
         await interaction.response.edit_message(content="Your listing remains open.", view=None)
 
 
+class FeedbackModal(discord.ui.Modal):
+    def __init__(self, cog: "Trade", trade_id: str, reviewer_id: int, recipient_id: int):
+        super().__init__(title="Leave trade feedback")
+        self.cog = cog
+        self.trade_id = trade_id
+        self.reviewer_id = reviewer_id
+        self.recipient_id = recipient_id
+        self.rating = discord.ui.TextInput(
+            label="Rating (1 to 5 stars)", placeholder="5", required=True, max_length=1
+        )
+        self.comment = discord.ui.TextInput(
+            label="Optional comment", style=discord.TextStyle.paragraph,
+            required=False, max_length=500,
+        )
+        self.add_item(self.rating)
+        self.add_item(self.comment)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.reviewer_id:
+            await interaction.response.send_message("This feedback form isn't assigned to you.", ephemeral=True)
+            return
+        try:
+            rating = int(self.rating.value)
+            if rating < 1 or rating > 5:
+                raise ValueError
+            await self.cog.submit_feedback(
+                self.trade_id, self.reviewer_id, self.recipient_id, rating, self.comment.value.strip()
+            )
+        except ValueError as exc:
+            message = str(exc) or "Rating must be a whole number from 1 to 5."
+            await interaction.response.send_message(message, ephemeral=True)
+            return
+        await interaction.response.send_message("Thank you. Your feedback has been recorded.", ephemeral=True)
+
+
+class FeedbackView(discord.ui.View):
+    def __init__(self, cog: "Trade", trade_id: str, reviewer_id: int, recipient_id: int):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.trade_id = trade_id
+        self.reviewer_id = reviewer_id
+        self.recipient_id = recipient_id
+        self.feedback.custom_id = f"trade:feedback:{trade_id}:{reviewer_id}"
+
+    @discord.ui.button(label="Leave feedback", style=discord.ButtonStyle.primary, emoji="⭐")
+    async def feedback(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.reviewer_id:
+            await interaction.response.send_message("This feedback button belongs to one of the traders.", ephemeral=True)
+            return
+        await interaction.response.send_modal(
+            FeedbackModal(self.cog, self.trade_id, self.reviewer_id, self.recipient_id)
+        )
+
+
+class GiveawayFeedbackModal(discord.ui.Modal):
+    def __init__(self, cog: "Trade", listing_id: str, reviewer_id: int, host_id: int):
+        super().__init__(title="Review giveaway host")
+        self.cog = cog
+        self.listing_id = listing_id
+        self.reviewer_id = reviewer_id
+        self.host_id = host_id
+        self.rating = discord.ui.TextInput(label="Rating (1 to 5 stars)", placeholder="5", required=True, max_length=1)
+        self.comment = discord.ui.TextInput(label="Optional comment", style=discord.TextStyle.paragraph, required=False, max_length=500)
+        self.add_item(self.rating)
+        self.add_item(self.comment)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.reviewer_id:
+            await interaction.response.send_message("This review isn't assigned to you.", ephemeral=True)
+            return
+        try:
+            rating = int(self.rating.value)
+            if not 1 <= rating <= 5:
+                raise ValueError
+            await self.cog.submit_giveaway_feedback(
+                self.listing_id, self.reviewer_id, self.host_id, rating, self.comment.value.strip()
+            )
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc) or "Rating must be between 1 and 5.", ephemeral=True)
+            return
+        await interaction.response.send_message("Your giveaway feedback has been recorded separately from trader ratings.", ephemeral=True)
+
+
+class GiveawayReviewView(discord.ui.View):
+    def __init__(self, cog: "Trade", listing_id: str, winner_id: int, host_id: int):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.listing_id = listing_id
+        self.winner_id = winner_id
+        self.host_id = host_id
+        button = discord.ui.Button(
+            label="Review giveaway host", style=discord.ButtonStyle.primary, emoji="⭐",
+            custom_id=f"giveaway:review:{listing_id}:{winner_id}",
+        )
+        button.callback = self.review
+        self.add_item(button)
+
+    async def review(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.winner_id:
+            await interaction.response.send_message("Only the confirmed giveaway winner can review the host.", ephemeral=True)
+            return
+        await interaction.response.send_modal(
+            GiveawayFeedbackModal(self.cog, self.listing_id, self.winner_id, self.host_id)
+        )
+
+
+class PublicTradeReviewView(discord.ui.View):
+    def __init__(self, cog: "Trade", trade_id: str, owner_id: int, offeror_id: int):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.trade_id = trade_id
+        self.owner_id = int(owner_id)
+        self.offeror_id = int(offeror_id)
+        button = discord.ui.Button(
+            label="Review the other trader", style=discord.ButtonStyle.primary, emoji="⭐",
+            custom_id=f"trade:public-review:{trade_id}",
+        )
+        button.callback = self.review
+        self.add_item(button)
+
+    async def review(self, interaction: discord.Interaction) -> None:
+        participants = {self.owner_id, self.offeror_id}
+        if interaction.user.id not in participants:
+            await interaction.response.send_message("Only the two participants can review this exchange.", ephemeral=True)
+            return
+        recipient_id = next(member_id for member_id in participants if member_id != interaction.user.id)
+        await interaction.response.send_modal(
+            FeedbackModal(self.cog, self.trade_id, interaction.user.id, recipient_id)
+        )
+
+
+class GiveawayView(discord.ui.View):
+    def __init__(self, cog: "Trade", listing_id: str, owner_id: int):
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.listing_id = listing_id
+        self.owner_id = owner_id
+        self.enter.custom_id = f"giveaway:enter:{listing_id}"
+        self.claim.custom_id = f"giveaway:claim:{listing_id}"
+        self.redraw.custom_id = f"giveaway:redraw:{listing_id}"
+        self.edit_button.custom_id = f"giveaway:edit:{listing_id}"
+        self.withdraw_button.custom_id = f"giveaway:withdraw:{listing_id}"
+
+    @discord.ui.button(label="Edit", style=discord.ButtonStyle.secondary, emoji="✏️")
+    async def edit_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        listing = await self.cog.listings.get_listing(self.listing_id)
+        if listing is None or listing["status"] != "open":
+            await interaction.response.send_message("This giveaway is no longer open.", ephemeral=True)
+            return
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Only the giveaway host can edit it.", ephemeral=True)
+            return
+        module = self.cog.bot.games.get(listing["game_id"])
+        await interaction.response.send_modal(ListingEditModal(self.cog, listing, module))
+
+    @discord.ui.button(label="Withdraw", style=discord.ButtonStyle.danger, emoji="🗑️")
+    async def withdraw_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        listing = await self.cog.listings.get_listing(self.listing_id)
+        if listing is None or listing["status"] != "open":
+            await interaction.response.send_message("This giveaway is no longer open.", ephemeral=True)
+            return
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Only the giveaway host can withdraw it.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            "Are you sure you want to withdraw this giveaway?",
+            ephemeral=True,
+            view=CloseConfirmationView(self.cog, self.listing_id, interaction.user.id),
+        )
+
+    @discord.ui.button(label="Enter Giveaway", style=discord.ButtonStyle.success, emoji="🎟️")
+    async def enter(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            inserted, count = await self.cog.listings.enter_giveaway(
+                self.listing_id, interaction.user.id, interaction.user.name
+            )
+            await interaction.response.send_message(
+                f"You're entered! ({count} eligible entr{'y' if count == 1 else 'ies'})." if inserted
+                else f"You're already entered. ({count} eligible entries).", ephemeral=True
+            )
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+
+    @discord.ui.button(label="Claim Prize", style=discord.ButtonStyle.primary, emoji="🏆")
+    async def claim(self, interaction: discord.Interaction, button: discord.ui.Button):
+        try:
+            await self.cog.listings.claim_giveaway(self.listing_id, interaction.user.id)
+            listing = await self.cog.listings.get_listing(self.listing_id)
+            await self.cog.refresh_public_listing(listing, remove_controls=True, status="completed")
+            await interaction.response.send_message("Congratulations! The giveaway prize is yours.", ephemeral=True)
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+
+    @discord.ui.button(label="Redraw", style=discord.ButtonStyle.danger, emoji="🔄")
+    async def redraw(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Only the giveaway host can redraw.", ephemeral=True)
+            return
+        try:
+            result = await self.cog.listings.draw_giveaway_winner(self.listing_id, redraw=True)
+            if result is None:
+                await interaction.response.send_message("No eligible entrants remain. The giveaway is closed.", ephemeral=True)
+                return
+            await interaction.response.send_message(
+                f"New winner: <@{result['winner_id']}>. They have 48 hours to claim.",
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
+            await self.cog.notify_giveaway_winner(self.listing_id, result)
+        except ValueError as exc:
+            await interaction.response.send_message(str(exc), ephemeral=True)
+
 class CreateListingModal(discord.ui.Modal):
     def __init__(self, cog: "Trade", game_id: str, listing_type: str):
         super().__init__(title=f"Create {LISTING_TYPES[listing_type]} listing")
@@ -405,7 +759,11 @@ class CreateListingModal(discord.ui.Modal):
             self.requesting_input = discord.ui.TextInput(label=label, placeholder="1\n25\nPikachu", style=discord.TextStyle.paragraph, required=True, max_length=1000)
         self.description_input = discord.ui.TextInput(label="Additional details (optional)", style=discord.TextStyle.paragraph, required=False, max_length=800)
         self.expiry_input = discord.ui.TextInput(label="Expires in days (1–90)", default="30", required=True, max_length=2)
-        for item in (self.title_input, self.offering_input, self.requesting_input, self.description_input, self.expiry_input):
+        self.giveaway_hours_input = (
+            discord.ui.TextInput(label="Entry duration in hours (1–720)", default="24", required=True, max_length=3)
+            if listing_type == "giveaway" else None
+        )
+        for item in (self.title_input, self.offering_input, self.requesting_input, self.description_input, self.expiry_input, self.giveaway_hours_input):
             if item is not None:
                 self.add_item(item)
 
@@ -418,6 +776,9 @@ class CreateListingModal(discord.ui.Modal):
             days = int(self.expiry_input.value)
             if not 1 <= days <= 90:
                 raise ValueError("Expiration must be between 1 and 90 days.")
+            giveaway_hours = int(self.giveaway_hours_input.value) if self.giveaway_hours_input else None
+            if giveaway_hours is not None and not 1 <= giveaway_hours <= 720:
+                raise ValueError("Giveaway entry duration must be between 1 and 720 hours.")
         except (ValueError, TypeError) as exc:
             await interaction.response.send_message(f"Couldn't create the listing: {exc}", ephemeral=True)
             return
@@ -443,24 +804,47 @@ class CreateListingModal(discord.ui.Modal):
             listing_type=self.listing_type, title=title, description=self.description_input.value.strip(),
             offering=offering, requesting=requesting, expires_at=datetime.now(timezone.utc) + timedelta(days=days),
         )
+        if self.listing_type == "giveaway":
+            await self.cog.listings.create_giveaway(
+                listing_id, datetime.now(timezone.utc) + timedelta(hours=giveaway_hours)
+            )
         listing = await self.cog.listings.get_listing(listing_id)
         try:
-            public_message = await channel.send(embed=listing_embed(listing, module), view=ListingControls(self.cog, listing_id, self.listing_type))
+            ping_role_id = await self.cog.get_ping_role(self.listing_type)
+            ping_content = f"<@&{ping_role_id}>" if ping_role_id else None
+            public_message = await channel.send(content=ping_content, embed=listing_embed(listing, module), view=(GiveawayView(self.cog, listing_id, interaction.user.id) if self.listing_type == "giveaway" else ListingControls(self.cog, listing_id, self.listing_type)), allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False))
         except discord.HTTPException:
             await self.cog.listings.close_listing(listing_id, interaction.user.id)
             logger.exception("Could not publish listing %s", listing_id)
             await interaction.followup.send("I couldn't publish the listing. Check the bot's channel permissions and try again.", ephemeral=True)
             return
+        # Giveaways are managed from the public post because they do not receive
+        # offers. All other listing types need a private host thread so incoming
+        # offers and their response controls are visible to the listing owner.
         thread_id = None
-        try:
-            thread = await channel.create_thread(name=format_management_thread_name(title, interaction.user.display_name), type=discord.ChannelType.private_thread, invitable=False, reason="Private listing management thread")
-            await thread.add_user(interaction.user)
-            await thread.send(f"Private management thread for **{title}**. Only you and server staff can see this thread. Incoming offers and counteroffers will appear here.")
-            thread_id = thread.id
-        except discord.HTTPException:
-            logger.exception("Could not create private management thread for listing %s", listing_id)
+        if self.listing_type != "giveaway":
+            try:
+                thread = await channel.create_thread(
+                    name=format_management_thread_name(title, interaction.user.display_name),
+                    type=discord.ChannelType.private_thread,
+                    invitable=False,
+                    reason="Private listing management thread",
+                )
+                await thread.add_user(interaction.user)
+                await thread.send(
+                    f"Private management thread for **{title}**. Only you and server staff can see this thread. "
+                    "Incoming offers will appear here."
+                )
+                thread_id = thread.id
+            except discord.HTTPException:
+                logger.exception("Could not create private management thread for listing %s", listing_id)
         await self.cog.listings.set_discord_references(listing_id, channel.id, public_message.id, thread_id)
-        note = "Your listing is live!" + (f" Your private management thread is <#{thread_id}>." if thread_id else " I couldn't create its private management thread; please ask staff to check thread permissions.")
+        if self.listing_type == "giveaway":
+            note = "Your giveaway is live! You can manage it directly from the buttons on its public post."
+        elif thread_id:
+            note = f"Your listing is live! Incoming offers will appear in your private thread: <#{thread_id}>."
+        else:
+            note = "Your listing is live, but I couldn't create its private offer thread. Please ask staff to check thread permissions; offers will be sent by DM as a fallback."
         await interaction.followup.send(note, ephemeral=True)
 
 
@@ -511,55 +895,83 @@ def listing_type_prompt() -> str:
 
 
 class GameSelect(discord.ui.Select):
-    def __init__(self, cog: "Trade", modules: list[dict]):
+    def __init__(self, cog: "Trade", modules: list[dict], page: int = 0):
         self.cog = cog
-        options = [discord.SelectOption(label=m["display_name"], value=m["game_id"]) for m in modules[:25]]
-        super().__init__(placeholder="Choose a game", min_values=1, max_values=1, options=options)
+        start = page * 25
+        options = [discord.SelectOption(label=m["display_name"], value=m["game_id"])
+                   for m in modules[start:start + 25]]
+        super().__init__(placeholder=f"Choose a game (page {page + 1}/{max(1, (len(modules) + 24) // 25)})",
+                         min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(
-            content=listing_type_prompt(),
-            view=ListingTypeView(self.cog, self.values[0]),
-        )
+        await interaction.response.edit_message(content=listing_type_prompt(),
+                                                view=ListingTypeView(self.cog, self.values[0]))
 
 
 class GameSelectView(discord.ui.View):
     def __init__(self, cog: "Trade", modules: list[dict]):
         super().__init__(timeout=180)
-        self.add_item(GameSelect(cog, modules))
+        self.cog, self.modules, self.page = cog, modules, 0
+        self._render()
+
+    def _render(self):
+        self.clear_items()
+        self.add_item(GameSelect(self.cog, self.modules, self.page))
+        if len(self.modules) > 25:
+            previous = discord.ui.Button(label="Previous", style=discord.ButtonStyle.secondary, disabled=self.page == 0)
+            next_button = discord.ui.Button(label="Next", style=discord.ButtonStyle.secondary,
+                                            disabled=(self.page + 1) * 25 >= len(self.modules))
+            async def go_previous(interaction):
+                self.page -= 1; self._render(); await interaction.response.edit_message(view=self)
+            async def go_next(interaction):
+                self.page += 1; self._render(); await interaction.response.edit_message(view=self)
+            previous.callback, next_button.callback = go_previous, go_next
+            self.add_item(previous); self.add_item(next_button)
 
 
 class ConfigureGamesSelect(discord.ui.Select):
-    def __init__(self, cog: "Trade", modules: list[dict], enabled_ids: set[str]):
-        self.cog = cog
-        options = [
-            discord.SelectOption(
-                label=module.display_name,
-                value=module.game_id,
-                default=module.game_id in enabled_ids,
-            )
-            for module in modules[:25]
-        ]
-        super().__init__(
-            placeholder="Choose the games available on this server",
-            min_values=1,
-            max_values=len(options),
-            options=options,
-        )
+    def __init__(self, cog: "Trade", view: "ConfigureGamesView"):
+        self.cog, self.parent_view = cog, view
+        page_modules = view.modules[view.page * 25:(view.page + 1) * 25]
+        self.page_ids = {module.game_id for module in page_modules}
+        options = [discord.SelectOption(label=m.display_name, value=m.game_id,
+                                        default=m.game_id in view.selected_ids) for m in page_modules]
+        super().__init__(placeholder=f"Choose enabled games (page {view.page + 1}/{max(1, (len(view.modules) + 24) // 25)})",
+                         min_values=0, max_values=len(options), options=options)
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        await self.cog.listings.set_enabled_games(self.values)
-        names = [self.cog.bot.games.get(game_id).display_name for game_id in self.values]
-        await interaction.response.edit_message(
-            content="Enabled games: " + ", ".join(names),
-            view=None,
-        )
+        self.parent_view.selected_ids.difference_update(self.page_ids)
+        self.parent_view.selected_ids.update(self.values)
+        if not self.parent_view.selected_ids:
+            await interaction.response.send_message("At least one game must remain enabled.", ephemeral=True)
+            return
+        await self.cog.listings.set_enabled_games(sorted(self.parent_view.selected_ids))
+        self.parent_view._render()
+        names = [self.cog.bot.games.get(game_id).display_name for game_id in sorted(self.parent_view.selected_ids)]
+        await interaction.response.edit_message(content="Enabled games: " + ", ".join(names), view=self.parent_view)
 
 
 class ConfigureGamesView(discord.ui.View):
     def __init__(self, cog: "Trade", modules: list[dict], enabled_ids: set[str]):
-        super().__init__(timeout=180)
-        self.add_item(ConfigureGamesSelect(cog, modules, enabled_ids))
+        super().__init__(timeout=300)
+        self.cog, self.modules = cog, modules
+        self.selected_ids = set(enabled_ids)
+        self.page = 0
+        self._render()
+
+    def _render(self):
+        self.clear_items()
+        self.add_item(ConfigureGamesSelect(self.cog, self))
+        if len(self.modules) > 25:
+            previous = discord.ui.Button(label="Previous", style=discord.ButtonStyle.secondary, disabled=self.page == 0)
+            next_button = discord.ui.Button(label="Next", style=discord.ButtonStyle.secondary,
+                                            disabled=(self.page + 1) * 25 >= len(self.modules))
+            async def go_previous(interaction):
+                self.page -= 1; self._render(); await interaction.response.edit_message(view=self)
+            async def go_next(interaction):
+                self.page += 1; self._render(); await interaction.response.edit_message(view=self)
+            previous.callback, next_button.callback = go_previous, go_next
+            self.add_item(previous); self.add_item(next_button)
 
 
 class Trade(commands.GroupCog, group_name="trade", group_description="Create and manage community trade listings."):
@@ -568,6 +980,7 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
         self.listings = ListingService(bot.database)
         self.offers = OfferService(bot.database)
         self.expiration_worker.start()
+        self.leaderboard_worker.start()
 
     async def cog_load(self) -> None:
         for module in self.bot.games.all():
@@ -577,10 +990,12 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
         async with self.bot.database.lock:
             await self.bot.database.connection.execute("UPDATE games SET enabled = 0 WHERE game_id = 'pokemon'")
             await self.bot.database.connection.commit()
+        await self.migrate_alola_collection_entries()
         await self.restore_listing_views()
 
     async def cog_unload(self) -> None:
         self.expiration_worker.cancel()
+        self.leaderboard_worker.cancel()
 
     def validate_bundles(self, listing_type: str, offering: list[dict], requesting: list[dict]) -> None:
         if listing_type in {"trade", "giveaway", "open_offer"} and not offering:
@@ -592,6 +1007,54 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
         if listing_type in {"giveaway", "open_offer"} and requesting:
             raise ValueError("Giveaways and open offers don't need a requested bundle.")
 
+    async def migrate_alola_collection_entries(self) -> None:
+        """Merge legacy island progress into each game's full Alola Pokédex."""
+        api = self.bot.pokemon_api
+        for game_id, api_id in (
+            ("pokemon-sun", 16), ("pokemon-moon", 16),
+            ("pokemon-ultra-sun", 21), ("pokemon-ultra-moon", 21),
+        ):
+            try:
+                dex = await api._cached_json(
+                    f"pokedex:{api_id}", f"https://pokeapi.co/api/v2/pokedex/{api_id}/"
+                )
+            except Exception:
+                logger.warning("Skipping Alola collection migration for %s: full Pokédex data unavailable.", game_id)
+                continue
+            number_by_species = {
+                entry["pokemon_species"]["name"]: int(entry["entry_number"])
+                for entry in dex.get("pokemon_entries", [])
+            }
+            async with self.bot.database.lock:
+                cursor = await self.bot.database.connection.execute(
+                    "SELECT id, user_id, pokemon_name, national_dex_number, status, shiny FROM pokemon_collection_dex_entries "
+                    "WHERE game_id = ? AND dex_id IN ('melemele','akala','ulaula','poni')",
+                    (game_id,),
+                )
+                rows = await cursor.fetchall()
+                for row in rows:
+                    slug = re.sub(r"[^a-z0-9]", "", str(row["pokemon_name"]).strip().lower())
+                    full_number = next((number for species, number in number_by_species.items()
+                                        if re.sub(r"[^a-z0-9]", "", species.lower()) == slug), None)
+                    if full_number is None:
+                        # Older records may store a display name; national dex
+                        # number is retained as a safe fallback for the record.
+                        full_number = int(row["national_dex_number"])
+                    await self.bot.database.connection.execute(
+                        "INSERT INTO pokemon_collection_dex_entries "
+                        "(id,user_id,game_id,dex_id,dex_name,pokemon_name,national_dex_number,game_dex_number,status,shiny) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?) "
+                        "ON CONFLICT(user_id,game_id,dex_id,national_dex_number,status) DO UPDATE SET "
+                        "game_dex_number=excluded.game_dex_number, dex_name=excluded.dex_name, shiny=MAX(shiny,excluded.shiny), "
+                        "updated_at=CURRENT_TIMESTAMP",
+                        (uuid.uuid4().hex, row["user_id"], game_id, "alola", "Alola Pokédex",
+                         row["pokemon_name"], row["national_dex_number"], full_number, row["status"], row["shiny"]),
+                    )
+                    await self.bot.database.connection.execute(
+                        "DELETE FROM pokemon_collection_dex_entries WHERE id=?", (row["id"],)
+                    )
+                await self.bot.database.connection.commit()
+
     async def restore_listing_views(self) -> None:
         async with self.bot.database.lock:
             cursor = await self.bot.database.connection.execute(
@@ -599,7 +1062,14 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             )
             rows = await cursor.fetchall()
         for row in rows:
-            self.bot.add_view(ListingControls(self, row["id"], row["listing_type"]))
+            if row["listing_type"] == "giveaway":
+                async with self.bot.database.lock:
+                    cursor = await self.bot.database.connection.execute("SELECT owner_id FROM listings WHERE id = ?", (row["id"],))
+                    owner = await cursor.fetchone()
+                if owner:
+                    self.bot.add_view(GiveawayView(self, row["id"], owner["owner_id"]))
+            else:
+                self.bot.add_view(ListingControls(self, row["id"], row["listing_type"]))
         async with self.bot.database.lock:
             cursor = await self.bot.database.connection.execute(
                 "SELECT id FROM offers WHERE status = 'pending'"
@@ -607,37 +1077,80 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             pending_offers = await cursor.fetchall()
         for row in pending_offers:
             self.bot.add_view(OfferActionView(self, row["id"]))
-        logger.info("Restored controls for %s open listing(s) and %s pending offer(s).", len(rows), len(pending_offers))
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT t.id AS trade_id, l.owner_id, o.offeror_id FROM trades t "
+                "JOIN listings l ON l.id = t.listing_id "
+                "JOIN offers o ON o.id = t.accepted_offer_id "
+                "WHERE t.status = 'arranging' AND l.status = 'pending'"
+            )
+            active_trades = await cursor.fetchall()
+        for trade in active_trades:
+            self.bot.add_view(AcceptedTradeView(self, trade["trade_id"], trade["owner_id"], trade["offeror_id"]))
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT t.id AS trade_id, l.owner_id, o.offeror_id "
+                "FROM trades t JOIN listings l ON l.id = t.listing_id "
+                "JOIN offers o ON o.id = t.accepted_offer_id "
+                "WHERE t.status = 'completed'"
+            )
+            completed_trades = await cursor.fetchall()
+            for trade in completed_trades:
+                participants = {int(trade["owner_id"]), int(trade["offeror_id"])}
+                # A valid trade has two distinct participants. Legacy or malformed
+                # rows with the same ID must not prevent the extension from loading.
+                if len(participants) != 2:
+                    logger.warning(
+                        "Skipping feedback controls for trade %s because it does not have two distinct participants.",
+                        trade["trade_id"],
+                    )
+                    continue
+                self.bot.add_view(PublicTradeReviewView(self, trade["trade_id"], trade["owner_id"], trade["offeror_id"]))
+                for reviewer_id in participants:
+                    cursor = await self.bot.database.connection.execute(
+                        "SELECT 1 FROM trade_feedback WHERE trade_id = ? AND from_user_id = ?",
+                        (trade["trade_id"], reviewer_id),
+                    )
+                    if await cursor.fetchone() is None:
+                        recipient_id = next(member_id for member_id in participants if member_id != reviewer_id)
+                        self.bot.add_view(FeedbackView(self, trade["trade_id"], reviewer_id, recipient_id))
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT g.listing_id, g.current_winner_id, l.owner_id FROM giveaways g "
+                "JOIN listings l ON l.id=g.listing_id WHERE g.status='claimed' AND g.current_winner_id IS NOT NULL"
+            )
+            claimed_giveaways = await cursor.fetchall()
+        for giveaway in claimed_giveaways:
+            self.bot.add_view(GiveawayReviewView(
+                self, giveaway["listing_id"], int(giveaway["current_winner_id"]), int(giveaway["owner_id"])
+            ))
+            try:
+                listing = await self.listings.get_listing(giveaway["listing_id"])
+                if listing:
+                    await self.refresh_public_listing(listing, remove_controls=True, status="completed")
+            except Exception:
+                logger.exception("Could not restore giveaway review button for %s", giveaway["listing_id"])
+
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT DISTINCT l.id FROM listings l JOIN trades t ON t.listing_id=l.id WHERE t.status='completed'"
+            )
+            completed_listing_ids = [row["id"] for row in await cursor.fetchall()]
+        for listing_id in completed_listing_ids:
+            try:
+                listing = await self.listings.get_listing(listing_id)
+                if listing:
+                    await self.refresh_public_listing(listing, status=listing["status"])
+            except Exception:
+                logger.exception("Could not restore public trade review button for %s", listing_id)
+        logger.info(
+            "Restored controls for %s open listing(s), %s pending offer(s), and %s accepted trade(s).",
+            len(rows), len(pending_offers), len(active_trades)
+        )
 
     async def refresh_management_thread_name(self, listing: dict, guild: discord.Guild | None) -> None:
-        if not listing or not listing.get("discord_thread_id"):
-            return
-        thread = self.bot.get_channel(listing["discord_thread_id"])
-        if thread is None:
-            try:
-                thread = await self.bot.fetch_channel(listing["discord_thread_id"])
-            except discord.HTTPException:
-                logger.warning("Could not fetch management thread for listing %s", listing["id"])
-                return
-        if not isinstance(thread, discord.Thread):
-            return
-        display_name = listing.get("username") or "Unknown member"
-        if guild is not None:
-            member = guild.get_member(listing["owner_id"])
-            if member is None:
-                try:
-                    member = await guild.fetch_member(listing["owner_id"])
-                except discord.HTTPException:
-                    member = None
-            if member is not None:
-                display_name = member.display_name
-        try:
-            await thread.edit(
-                name=format_management_thread_name(listing.get("title") or "Untitled listing", display_name),
-                reason="Keep management thread name in sync with listing title",
-            )
-        except discord.HTTPException:
-            logger.exception("Could not rename management thread for listing %s", listing["id"])
+        # Retained as a compatibility no-op for existing call sites.
+        return
 
     async def refresh_public_listing(self, listing: dict, remove_controls: bool = False, status: str | None = None) -> None:
         if not listing or not listing.get("discord_message_id"):
@@ -649,7 +1162,35 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
         try:
             message = await channel.fetch_message(listing["discord_message_id"])
             module = self.bot.games.get(listing["game_id"])
-            view = None if remove_controls else ListingControls(self, listing["id"], listing.get("listing_type"))
+            if listing.get("listing_type") == "giveaway":
+                async with self.bot.database.lock:
+                    cursor = await self.bot.database.connection.execute(
+                        "SELECT current_winner_id, status FROM giveaways WHERE listing_id = ?",
+                        (listing["id"],),
+                    )
+                    giveaway = await cursor.fetchone()
+                if giveaway and giveaway["status"] == "claimed" and giveaway["current_winner_id"]:
+                    view = GiveawayReviewView(self, listing["id"], int(giveaway["current_winner_id"]), int(listing["owner_id"]))
+                elif remove_controls:
+                    view = None
+                else:
+                    view = GiveawayView(self, listing["id"], listing["owner_id"])
+            else:
+                view = None if remove_controls else ListingControls(self, listing["id"], listing.get("listing_type"))
+                async with self.bot.database.lock:
+                    cursor = await self.bot.database.connection.execute(
+                        "SELECT t.id AS trade_id, l.owner_id, o.offeror_id FROM trades t "
+                        "JOIN listings l ON l.id=t.listing_id JOIN offers o ON o.id=t.accepted_offer_id "
+                        "WHERE t.listing_id=? AND t.status='completed' ORDER BY t.completed_at DESC LIMIT 1",
+                        (listing["id"],),
+                    )
+                    completed = await cursor.fetchone()
+                if completed:
+                    review_view = PublicTradeReviewView(self, completed["trade_id"], completed["owner_id"], completed["offeror_id"])
+                    if view is None:
+                        view = review_view
+                    else:
+                        view.add_item(review_view.children[0])
             await message.edit(embed=listing_embed(listing, module, status=status), view=view)
         except discord.NotFound:
             logger.warning("Public listing message %s no longer exists.", listing["discord_message_id"])
@@ -657,7 +1198,7 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             logger.exception("Could not refresh listing message %s", listing["id"])
 
     async def delete_listing_threads(self, listing: dict) -> None:
-        """Delete the management thread and all trade-coordination threads for a listing."""
+        """Delete any legacy management thread and all trade-coordination threads for a listing."""
         if not listing:
             return
         thread_ids: set[int] = set()
@@ -687,44 +1228,215 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
                 except discord.HTTPException:
                     logger.exception("Could not delete thread %s for listing %s", thread_id, listing["id"])
 
-    @app_commands.command(name="complete", description="Mark one of your accepted trades as completed.")
+    async def confirm_trade_from_button(
+        self, interaction: discord.Interaction, trade_id: str, owner_id: int, offeror_id: int
+    ) -> None:
+        participants = {owner_id, offeror_id}
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT l.id, l.status, t.status AS trade_status, t.discord_thread_id "
+                "FROM trades t JOIN listings l ON l.id = t.listing_id WHERE t.id = ?", (trade_id,)
+            )
+            active = await cursor.fetchone()
+            if active is None or active["status"] != "pending" or active["trade_status"] != "arranging":
+                await interaction.followup.send("This trade is no longer awaiting confirmation.", ephemeral=True)
+                return
+            await self.bot.database.connection.execute(
+                "INSERT OR IGNORE INTO trade_confirmations (trade_id, discord_user_id) VALUES (?, ?)",
+                (trade_id, interaction.user.id),
+            )
+            cursor = await self.bot.database.connection.execute(
+                "SELECT COUNT(*) FROM trade_confirmations WHERE trade_id = ?", (trade_id,)
+            )
+            confirmed = int((await cursor.fetchone())[0])
+            cursor = await self.bot.database.connection.execute(
+                "SELECT id FROM listings WHERE id = ?", (active["id"],)
+            )
+            await self.bot.database.connection.commit()
+        if confirmed < 2:
+            other_id = next(member_id for member_id in participants if member_id != interaction.user.id)
+            thread = self.bot.get_channel(active["discord_thread_id"]) if active["discord_thread_id"] else None
+            if isinstance(thread, discord.Thread):
+                await thread.send(f"<@{interaction.user.id}> confirmed completion. Waiting for <@{other_id}>.")
+            await interaction.followup.send("Your confirmation is recorded. The trade will complete when the other trader confirms.", ephemeral=True)
+            try:
+                other = self.bot.get_user(other_id) or await self.bot.fetch_user(other_id)
+                await other.send("The other trader confirmed your accepted trade. Open the trade coordination thread and press **Confirm / Complete Trade** to finish it.")
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+            return
+        async with self.bot.database.lock:
+            await self.bot.database.connection.execute(
+                "UPDATE trades SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'arranging'",
+                (trade_id,),
+            )
+            await self.bot.database.connection.execute(
+                "INSERT INTO audit_log (actor_id, action, entity_type, entity_id) VALUES (?, 'listing_completed_mutual', 'listing', ?)",
+                (interaction.user.id, active["id"]),
+            )
+            await self.bot.database.connection.commit()
+        listing = await self.listings.get_listing(active["id"])
+        # Build the permanent public completion summary from the final accepted
+        # offer in the counteroffer chain, not from the listing's original terms.
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT o.offeror_id, o.target_id, o.trade_mode, u.username AS offeror_name, "
+                "target.username AS target_name "
+                "FROM trades t JOIN offers o ON o.id = t.accepted_offer_id "
+                "JOIN users u ON u.discord_user_id = o.offeror_id "
+                "JOIN users target ON target.discord_user_id = o.target_id WHERE t.id = ?",
+                (trade_id,),
+            )
+            accepted = await cursor.fetchone()
+            cursor = await self.bot.database.connection.execute(
+                "SELECT side, item_data FROM offer_items WHERE offer_id = ("
+                "SELECT accepted_offer_id FROM trades WHERE id = ?) ORDER BY side, position",
+                (trade_id,),
+            )
+            accepted_items = [
+                {"side": row["side"], "data": json.loads(row["item_data"])}
+                for row in await cursor.fetchall()
+            ]
+        final_status = "completed"
+        if accepted and listing:
+            module = self.bot.games.get(listing["game_id"])
+            formatted_offering = [module.format_item(x["data"]) for x in accepted_items if x["side"] == "offering"]
+            formatted_requesting = [module.format_item(x["data"]) for x in accepted_items if x["side"] == "requesting"]
+            owner_is_offeror = int(accepted["offeror_id"]) == int(listing["owner_id"])
+            if listing.get("listing_type") == "request":
+                responder_id = int(accepted["offeror_id"])
+                responder_name = accepted["offeror_name"]
+                # Remove every wishlist entry supplied in the final accepted offer.
+                supplied_numbers = {
+                    item["data"].get("dex_number")
+                    for item in accepted_items if item["side"] == "offering"
+                }
+                async with self.bot.database.lock:
+                    cursor = await self.bot.database.connection.execute(
+                        "SELECT id, item_data FROM listing_items WHERE listing_id = ? AND side = 'requesting'",
+                        (listing["id"],),
+                    )
+                    rows = await cursor.fetchall()
+                    remove_ids = [
+                        row["id"] for row in rows
+                        if json.loads(row["item_data"]).get("dex_number") in supplied_numbers
+                    ]
+                    if remove_ids:
+                        marks = ",".join("?" for _ in remove_ids)
+                        await self.bot.database.connection.execute(
+                            f"DELETE FROM listing_items WHERE id IN ({marks})", remove_ids
+                        )
+                    cursor = await self.bot.database.connection.execute(
+                        "SELECT COUNT(*) FROM listing_items WHERE listing_id = ? AND side = 'requesting'",
+                        (listing["id"],),
+                    )
+                    remaining = int((await cursor.fetchone())[0])
+                    final_status = "open" if remaining else "completed"
+                    await self.bot.database.connection.execute(
+                        "UPDATE listings SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (final_status, listing["id"]),
+                    )
+                    await self.bot.database.connection.commit()
+                listing = await self.listings.get_listing(listing["id"])
+                listing["completed_trade"] = {
+                    "request_listing": True,
+                    "responder_id": responder_id,
+                    "responder_name": responder_name,
+                    "responder_items": formatted_offering,
+                    "trade_mode": accepted["trade_mode"],
+                }
+            else:
+                listing["completed_trade"] = {
+                    "host_id": int(listing["owner_id"]),
+                    "other_id": int(accepted["target_id"] if owner_is_offeror else accepted["offeror_id"]),
+                    "host_name": listing.get("username") or "Listing owner",
+                    "other_name": accepted["offeror_name"] if not owner_is_offeror else accepted["target_name"],
+                    "host_gave": formatted_offering if owner_is_offeror else formatted_requesting,
+                    "other_gave": formatted_requesting if owner_is_offeror else formatted_offering,
+                }
+                await self.bot.database.lock.acquire()
+                try:
+                    await self.bot.database.connection.execute(
+                        "UPDATE listings SET status = 'completed', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                        (listing["id"],),
+                    )
+                    await self.bot.database.connection.commit()
+                finally:
+                    self.bot.database.lock.release()
+            try:
+                other_user = self.bot.get_user(int(listing["completed_trade"].get("other_id", listing["completed_trade"].get("responder_id", 0))))
+                if other_user and not listing["completed_trade"].get("request_listing"):
+                    listing["completed_trade"]["other_name"] = other_user.display_name
+            except (AttributeError, TypeError, ValueError):
+                pass
+        await self.refresh_public_listing(
+            listing, remove_controls=(final_status == "completed"), status=final_status
+        )
+        await interaction.followup.send("Both traders confirmed. The trade is complete. Its private threads are now being deleted.", ephemeral=True)
+        await self.send_feedback_requests(trade_id, participants)
+        await self.delete_listing_threads(listing)
+
+    @app_commands.command(name="complete", description="Confirm that your accepted trade is completed.")
     @app_commands.describe(listing_id="The first 8 characters of the listing ID")
     async def complete(self, interaction: discord.Interaction, listing_id: str) -> None:
         async with self.bot.database.lock:
             cursor = await self.bot.database.connection.execute(
-                "SELECT id FROM listings WHERE id LIKE ? AND owner_id = ? AND status = 'pending'",
-                (f"{listing_id.strip()}%", interaction.user.id),
+                "SELECT l.id, l.owner_id, t.id AS trade_id, o.offeror_id FROM listings l "
+                "JOIN trades t ON t.listing_id = l.id JOIN offers o ON o.id = t.accepted_offer_id "
+                "WHERE l.id LIKE ? AND l.status = 'pending' AND t.status = 'arranging'",
+                (f"{listing_id.strip()}%",),
             )
             matches = await cursor.fetchall()
         if len(matches) != 1:
-            await interaction.response.send_message(
-                "I couldn't find one pending listing with that ID belonging to you. Use `/trade my-listings` to check your listings.",
-                ephemeral=True,
-            )
+            await interaction.response.send_message("I couldn't find one active trade with that ID.", ephemeral=True)
             return
-        target_id = matches[0]["id"]
+        trade = matches[0]
+        participants = {trade["owner_id"], trade["offeror_id"]}
+        if interaction.user.id not in participants:
+            await interaction.response.send_message("Only the two members involved in this trade can confirm completion.", ephemeral=True)
+            return
         await interaction.response.defer(ephemeral=True, thinking=True)
         async with self.bot.database.lock:
             await self.bot.database.connection.execute(
+                "INSERT OR IGNORE INTO trade_confirmations (trade_id, discord_user_id) VALUES (?, ?)",
+                (trade["trade_id"], interaction.user.id),
+            )
+            cursor = await self.bot.database.connection.execute(
+                "SELECT COUNT(*) FROM trade_confirmations WHERE trade_id = ?", (trade["trade_id"],)
+            )
+            confirmed = int((await cursor.fetchone())[0])
+            await self.bot.database.connection.commit()
+        if confirmed < 2:
+            other_id = next(member_id for member_id in participants if member_id != interaction.user.id)
+            await interaction.followup.send(
+                f"Your completion confirmation is recorded. Waiting for <@{other_id}> to confirm.", ephemeral=True
+            )
+            try:
+                other = self.bot.get_user(other_id) or await self.bot.fetch_user(other_id)
+                await other.send(f"Your trade for listing `{listing_short_id(trade['id'])}` has been marked complete by the other trader. Use `/trade complete listing_id:{listing_short_id(trade['id'])}` to confirm.")
+            except (discord.Forbidden, discord.HTTPException):
+                pass
+            return
+        async with self.bot.database.lock:
+            await self.bot.database.connection.execute(
                 "UPDATE listings SET status = 'completed', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pending'",
-                (target_id,),
+                (trade["id"],),
             )
             await self.bot.database.connection.execute(
-                "UPDATE trades SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE listing_id = ? AND status = 'arranging'",
-                (target_id,),
+                "UPDATE trades SET status = 'completed', completed_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'arranging'",
+                (trade["trade_id"],),
             )
             await self.bot.database.connection.execute(
-                "INSERT INTO audit_log (actor_id, action, entity_type, entity_id) VALUES (?, 'listing_completed', 'listing', ?)",
-                (interaction.user.id, target_id),
+                "INSERT INTO audit_log (actor_id, action, entity_type, entity_id) VALUES (?, 'listing_completed_mutual', 'listing', ?)",
+                (interaction.user.id, trade["id"]),
             )
             await self.bot.database.connection.commit()
-        listing = await self.listings.get_listing(target_id)
+        listing = await self.listings.get_listing(trade["id"])
         await self.refresh_public_listing(listing, remove_controls=True, status="completed")
+        await interaction.followup.send("Both traders confirmed. The trade is complete. Its private threads are now being deleted.", ephemeral=True)
+        await self.send_feedback_requests(trade["trade_id"], {int(trade["owner_id"]), int(trade["offeror_id"])})
         await self.delete_listing_threads(listing)
-        await interaction.followup.send(
-            "Trade marked completed. The original listing remains visible with its Completed status, and associated threads have been deleted.",
-            ephemeral=True,
-        )
 
     def offer_embed(self, offer: dict) -> discord.Embed:
         listing = offer["listing"] or {}
@@ -747,6 +1459,12 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
         first_pokemon = next((x["data"] for x in offer["items"] if x["data"].get("image_url")), None)
         if first_pokemon:
             embed.set_thumbnail(url=first_pokemon["image_url"])
+        if listing.get("listing_type") == "request":
+            embed.add_field(
+                name="Exchange type",
+                value="Touch trade" if offer.get("trade_mode") == "touch" else "Keep",
+                inline=False,
+            )
         if offer.get("message"):
             embed.add_field(name="Message", value=offer["message"][:1024], inline=False)
         if offer.get("parent_offer_id"):
@@ -769,41 +1487,47 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
     async def publish_offer(self, offer: dict, guild: discord.Guild | None) -> bool:
         listing = offer.get("listing") or {}
         thread = await self.get_management_thread(listing)
-        delivered = thread is not None
-        view = OfferActionView(self, offer["id"])
-        if thread is not None:
+        is_counteroffer = bool(offer.get("parent_offer_id"))
+        delivered = False
+
+        # Initial offers are posted in the listing owner's private host thread.
+        # Counteroffers remain DM-only so they go only to the intended recipient.
+        if not is_counteroffer and thread is not None:
             try:
                 await thread.send(
                     content=f"<@{offer['target_id']}> New offer received.",
-                    embed=self.offer_embed(offer), view=view,
+                    embed=self.offer_embed(offer),
+                    view=OfferActionView(self, offer["id"]),
                 )
+                delivered = True
             except discord.HTTPException:
-                delivered = False
                 logger.exception("Could not post offer %s in management thread", offer["id"])
-        else:
-            logger.warning("Listing %s has no accessible management thread for offer %s", offer["listing_id"], offer["id"])
+        elif not is_counteroffer:
+            logger.warning(
+                "Listing %s has no accessible management thread for offer %s",
+                offer["listing_id"], offer["id"],
+            )
 
-        # A counteroffer recipient who is not the listing owner cannot access
-        # the management thread, so DM delivery is required for their controls.
-        needs_recipient_dm = (
-            offer["target_id"] != listing.get("owner_id")
-            or thread is None
-        )
-        if needs_recipient_dm:
+        # DM as a fallback when the host thread is unavailable, and always DM
+        # counteroffers.
+        if is_counteroffer or not delivered:
             try:
                 recipient = self.bot.get_user(offer["target_id"]) or await self.bot.fetch_user(offer["target_id"])
                 notice = (
                     f"You received a counteroffer on **{listing.get('title') or 'a listing'}**."
-                    if offer.get("parent_offer_id")
+                    if is_counteroffer
                     else f"You received an offer on **{listing.get('title') or 'your listing'}**."
                 )
-                await recipient.send(notice, embed=self.offer_embed(offer), view=OfferActionView(self, offer["id"]))
+                await recipient.send(
+                    notice, embed=self.offer_embed(offer),
+                    view=OfferActionView(self, offer["id"]),
+                )
                 delivered = True
             except (discord.Forbidden, discord.HTTPException):
                 delivered = False
                 logger.warning("Could not DM offer recipient %s for offer %s", offer["target_id"], offer["id"])
 
-        if not offer.get("parent_offer_id"):
+        if not is_counteroffer:
             try:
                 sender = self.bot.get_user(offer["offeror_id"]) or await self.bot.fetch_user(offer["offeror_id"])
                 await sender.send(f"Your offer on **{listing.get('title') or 'a listing'}** was delivered to the owner.")
@@ -813,12 +1537,6 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
 
     async def announce_offer_status(self, offer: dict, status: str, thread_id: int | None = None) -> None:
         listing = offer.get("listing") or {}
-        thread = await self.get_management_thread(listing)
-        if thread is not None:
-            message = f"Offer from <@{offer['offeror_id']}> was **{status}**."
-            if thread_id:
-                message += f" Trade coordination: <#{thread_id}>."
-            await thread.send(message)
         try:
             sender = self.bot.get_user(offer["offeror_id"]) or await self.bot.fetch_user(offer["offeror_id"])
             text = f"Your offer on **{listing.get('title') or 'a listing'}** was {status}."
@@ -879,22 +1597,26 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             offer_offered = [module.format_item(x["data"]) for x in offer["items"] if x["side"] == "offering"]
             offer_requested = [module.format_item(x["data"]) for x in offer["items"] if x["side"] == "requesting"]
             details = [
-                f"🤝 **Trade accepted!**",
-                f"Participants: <@{owner_id}> and <@{other_id}>",
-                f"Listing: **{listing.get('title') or 'Untitled listing'}**",
+                "🤝 **Accepted trade summary**",
+                f"**Game version:** {listing.get('game_name', listing.get('game_id', 'Unknown game'))}",
+                f"**Participants:** <@{owner_id}> (host) and <@{other_id}> (responder)",
+                f"**Listing:** {listing.get('title') or 'Untitled listing'}",
+                "",
+                "**Host's side**",
             ]
             if listing_offered:
-                details.append("**Listing offering:** " + ", ".join(listing_offered))
+                details.append("Giving: " + ", ".join(listing_offered))
             if listing_requested:
-                details.append("**Listing requesting:** " + ", ".join(listing_requested))
+                details.append("Receiving: " + ", ".join(listing_requested))
+            details.append("\n**Responder's side**")
             if offer_offered:
-                details.append("**Accepted offer:** " + ", ".join(offer_offered))
+                details.append("Giving: " + ", ".join(offer_offered))
             if offer_requested:
-                details.append("**Offer requests:** " + ", ".join(offer_requested))
+                details.append("Receiving: " + ", ".join(offer_requested))
             if offer.get("message"):
                 details.append("**Note:** " + offer["message"][:800])
             details.append("Coordinate the in-game exchange here. The bot cannot independently verify the game trade.")
-            await thread.send("\n".join(details))
+            await thread.send("\n".join(details), view=AcceptedTradeView(self, result["trade_id"], owner_id, other_id))
             return thread.id
         except discord.HTTPException:
             logger.exception("Could not create trade thread for trade %s", result["trade_id"])
@@ -1019,6 +1741,105 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             f"{module.display_name} {channel_type.name.lower()} channel set to {channel.mention}.", ephemeral=True
         )
 
+    async def get_ping_role(self, listing_type: str) -> int | None:
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT role_id FROM listing_ping_roles WHERE listing_type = ?", (listing_type,)
+            )
+            row = await cursor.fetchone()
+            return int(row[0]) if row else None
+
+    @app_commands.command(name="set-ping-role", description="Set the notification role for a listing type (staff only).")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.choices(listing_type=[
+        app_commands.Choice(name="Trade", value="trade"),
+        app_commands.Choice(name="Giveaway", value="giveaway"),
+        app_commands.Choice(name="Open to offers", value="open_offer"),
+        app_commands.Choice(name="Looking for", value="request"),
+    ])
+    async def set_ping_role(self, interaction: discord.Interaction, listing_type: app_commands.Choice[str], role: discord.Role) -> None:
+        async with self.bot.database.lock:
+            await self.bot.database.connection.execute(
+                "INSERT INTO listing_ping_roles (listing_type, role_id) VALUES (?, ?) "
+                "ON CONFLICT(listing_type) DO UPDATE SET role_id = excluded.role_id, updated_at = CURRENT_TIMESTAMP",
+                (listing_type.value, role.id),
+            )
+            await self.bot.database.connection.commit()
+        await interaction.response.send_message(f"{listing_type.name} listings will ping {role.mention}.", ephemeral=True, allowed_mentions=discord.AllowedMentions(roles=False))
+
+    @app_commands.command(name="remove-ping-role", description="Remove the notification role for a listing type (staff only).")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    @app_commands.choices(listing_type=[
+        app_commands.Choice(name="Trade", value="trade"),
+        app_commands.Choice(name="Giveaway", value="giveaway"),
+        app_commands.Choice(name="Open to offers", value="open_offer"),
+        app_commands.Choice(name="Looking for", value="request"),
+    ])
+    async def remove_ping_role(self, interaction: discord.Interaction, listing_type: app_commands.Choice[str]) -> None:
+        async with self.bot.database.lock:
+            await self.bot.database.connection.execute("DELETE FROM listing_ping_roles WHERE listing_type = ?", (listing_type.value,))
+            await self.bot.database.connection.commit()
+        await interaction.response.send_message(f"Removed the {listing_type.name} notification role.", ephemeral=True)
+
+    @app_commands.command(name="set-feedback-channel", description="Set the channel where completed-trade feedback is published (staff only).")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def set_feedback_channel(self, interaction: discord.Interaction, channel: discord.TextChannel) -> None:
+        async with self.bot.database.lock:
+            await self.bot.database.connection.execute(
+                "INSERT INTO channel_routing_settings (setting_key, setting_value, updated_at) "
+                "VALUES ('feedback_channel', ?, CURRENT_TIMESTAMP) "
+                "ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = CURRENT_TIMESTAMP",
+                (str(channel.id),),
+            )
+            await self.bot.database.connection.commit()
+        await interaction.response.send_message(f"Trade feedback will be published in {channel.mention}.", ephemeral=True)
+
+    @app_commands.command(name="remove-feedback-channel", description="Disable public feedback-channel notifications (staff only).")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def remove_feedback_channel(self, interaction: discord.Interaction) -> None:
+        async with self.bot.database.lock:
+            await self.bot.database.connection.execute(
+                "DELETE FROM channel_routing_settings WHERE setting_key = 'feedback_channel'"
+            )
+            await self.bot.database.connection.commit()
+        await interaction.response.send_message("The feedback channel has been disabled. Feedback will still be stored.", ephemeral=True)
+
+    @app_commands.command(name="feedback-channel", description="Show the configured feedback channel.")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def feedback_channel(self, interaction: discord.Interaction) -> None:
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT setting_value FROM channel_routing_settings WHERE setting_key = 'feedback_channel'"
+            )
+            row = await cursor.fetchone()
+        await interaction.response.send_message(
+            f"Feedback channel: <#{row['setting_value']}>" if row else "No feedback channel is configured.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="report-trade", description="Report a problem with an accepted trade (staff can review).")
+    @app_commands.describe(listing_id="The first 8 characters of the listing ID", reason="Briefly describe the issue", details="Optional additional context")
+    async def report_trade(self, interaction: discord.Interaction, listing_id: str, reason: str, details: str = "") -> None:
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT l.id, t.id AS trade_id, l.owner_id, o.offeror_id FROM listings l "
+                "JOIN trades t ON t.listing_id = l.id JOIN offers o ON o.id = t.accepted_offer_id "
+                "WHERE l.id LIKE ? AND t.status IN ('arranging', 'disputed')", (f"{listing_id.strip()}%",)
+            )
+            matches = await cursor.fetchall()
+            if len(matches) != 1 or interaction.user.id not in {matches[0]["owner_id"], matches[0]["offeror_id"]}:
+                await interaction.response.send_message("I couldn't find an active trade for that ID that you're part of.", ephemeral=True)
+                return
+            trade = matches[0]
+            report_id = uuid.uuid4().hex
+            await self.bot.database.connection.execute(
+                "INSERT INTO trade_reports (id, trade_id, listing_id, reporter_id, reason, details) VALUES (?, ?, ?, ?, ?, ?)",
+                (report_id, trade["trade_id"], trade["id"], interaction.user.id, reason[:200], details[:1500]),
+            )
+            await self.bot.database.connection.execute("UPDATE trades SET status = 'disputed' WHERE id = ?", (trade["trade_id"],))
+            await self.bot.database.connection.commit()
+        await interaction.response.send_message(f"Your report has been recorded (#{report_id[:8]}). Staff can review it.", ephemeral=True)
+
     @app_commands.command(name="my-listings", description="Show your currently open listings.")
     async def my_listings(self, interaction: discord.Interaction) -> None:
         rows = await self.listings.get_open_listings_for_owner(interaction.user.id)
@@ -1028,13 +1849,348 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
         lines = [f"• `{listing_short_id(row['id'])}` **{row['title']}** ({row['game_id']} · {LISTING_TYPES[row['listing_type']]})" for row in rows]
         await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
-    @tasks.loop(minutes=10)
+    async def submit_feedback(
+        self, trade_id: str, reviewer_id: int, recipient_id: int, rating: int, comment: str
+    ) -> None:
+        if rating < 1 or rating > 5:
+            raise ValueError("Rating must be between 1 and 5 stars.")
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT t.status, l.game_id, l.owner_id, o.offeror_id "
+                "FROM trades t JOIN listings l ON l.id = t.listing_id "
+                "JOIN offers o ON o.id = t.accepted_offer_id WHERE t.id = ?", (trade_id,)
+            )
+            trade = await cursor.fetchone()
+            if trade is None or trade["status"] != "completed":
+                raise ValueError("Feedback is only available for completed trades.")
+            participants = {int(trade["owner_id"]), int(trade["offeror_id"])}
+            if reviewer_id not in participants or recipient_id not in participants or reviewer_id == recipient_id:
+                raise ValueError("Only the two participants can review one another.")
+            try:
+                await self.bot.database.connection.execute(
+                    "INSERT INTO trade_feedback (id, trade_id, from_user_id, to_user_id, rating, comment) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (uuid.uuid4().hex, trade_id, reviewer_id, recipient_id, rating, comment or None),
+                )
+            except Exception as exc:
+                if "UNIQUE constraint failed" in str(exc):
+                    raise ValueError("You've already left feedback for this trade.") from exc
+                raise
+            cursor = await self.bot.database.connection.execute(
+                "SELECT display_name FROM games WHERE game_id = ?", (trade["game_id"],)
+            )
+            game = await cursor.fetchone()
+            await self.bot.database.connection.commit()
+        # Send a copy to the staff-configured feedback channel, if one is set.
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT setting_value FROM channel_routing_settings WHERE setting_key = 'feedback_channel'"
+            )
+            channel_row = await cursor.fetchone()
+        if channel_row:
+            channel = self.bot.get_channel(int(channel_row["setting_value"]))
+            if channel is None:
+                try:
+                    channel = await self.bot.fetch_channel(int(channel_row["setting_value"]))
+                except discord.HTTPException:
+                    channel = None
+            if isinstance(channel, discord.TextChannel):
+                embed = discord.Embed(title="New trade feedback", color=discord.Color.gold())
+                embed.add_field(name="Reviewer", value=f"<@{reviewer_id}>", inline=True)
+                embed.add_field(name="Trader reviewed", value=f"<@{recipient_id}>", inline=True)
+                embed.add_field(name="Rating", value=f"{'⭐' * rating} ({rating}/5)", inline=False)
+                embed.add_field(name="Comment", value=comment or "No comment provided.", inline=False)
+                embed.add_field(name="Game", value=game["display_name"] if game else "Unknown", inline=True)
+                embed.add_field(name="Trade reference", value=trade_id[:8].upper(), inline=True)
+                try:
+                    await channel.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+                except discord.HTTPException:
+                    logger.exception("Could not publish feedback for trade %s", trade_id)
+
+    async def submit_giveaway_feedback(
+        self, listing_id: str, reviewer_id: int, host_id: int, rating: int, comment: str
+    ) -> None:
+        if not 1 <= rating <= 5:
+            raise ValueError("Rating must be between 1 and 5 stars.")
+        if reviewer_id == host_id:
+            raise ValueError("You cannot review your own giveaway.")
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT g.status, g.current_winner_id, l.owner_id, l.game_id "
+                "FROM giveaways g JOIN listings l ON l.id=g.listing_id WHERE g.listing_id=?",
+                (listing_id,),
+            )
+            giveaway = await cursor.fetchone()
+            if (giveaway is None or giveaway["status"] != "claimed"
+                    or int(giveaway["current_winner_id"] or 0) != reviewer_id
+                    or int(giveaway["owner_id"]) != host_id):
+                raise ValueError("Only the confirmed winner of a claimed giveaway can review its host.")
+            try:
+                await self.bot.database.connection.execute(
+                    "INSERT INTO giveaway_feedback (id, listing_id, from_user_id, to_user_id, rating, comment) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (uuid.uuid4().hex, listing_id, reviewer_id, host_id, rating, comment or None),
+                )
+            except Exception as exc:
+                if "UNIQUE constraint failed" in str(exc):
+                    raise ValueError("You've already reviewed this giveaway.") from exc
+                raise
+            await self.bot.database.connection.commit()
+
+    async def send_feedback_requests(self, trade_id: str, participant_ids: set[int]) -> None:
+        if len(participant_ids) != 2:
+            logger.warning("Skipping feedback requests for trade %s: expected two distinct participants, got %s.", trade_id, len(participant_ids))
+            return
+        for reviewer_id in participant_ids:
+            recipient_id = next(member_id for member_id in participant_ids if member_id != reviewer_id)
+            try:
+                user = self.bot.get_user(reviewer_id) or await self.bot.fetch_user(reviewer_id)
+                await user.send(
+                    "Your trade has been marked complete. You can leave one review for the other trader.",
+                    view=FeedbackView(self, trade_id, reviewer_id, recipient_id),
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                logger.info("Could not DM feedback request to %s for trade %s", reviewer_id, trade_id)
+
+    async def notify_giveaway_winner(self, listing_id: str, result: dict) -> None:
+        listing = await self.listings.get_listing(listing_id)
+        if not listing:
+            return
+        channel_id = listing.get("discord_channel_id")
+        channel = self.bot.get_channel(channel_id) if channel_id else None
+        if isinstance(channel, discord.TextChannel) and listing.get("discord_message_id"):
+            try:
+                message = await channel.fetch_message(listing["discord_message_id"])
+                embed = message.embeds[0] if message.embeds else listing_embed(listing, self.bot.games.get(listing["game_id"]))
+                embed.add_field(name="Giveaway winner", value=f"<@{result['winner_id']}>\nDraw #{result['draw_number']} • 48 hours to claim", inline=False)
+                await message.edit(embed=embed, view=GiveawayView(self, listing_id, listing["owner_id"]))
+            except discord.HTTPException:
+                logger.exception("Could not publish giveaway winner for %s", listing_id)
+        try:
+            user = self.bot.get_user(result["winner_id"]) or await self.bot.fetch_user(result["winner_id"])
+            await user.send(
+                f"Congratulations! You won **{listing.get('title') or 'a giveaway'}**. "
+                "You have 48 hours to claim it using the **Claim Prize** button on the giveaway post."
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            logger.warning("Could not DM giveaway winner %s", result["winner_id"])
+
+    async def _leaderboard_settings(self):
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT * FROM leaderboard_settings WHERE guild_id = ?", (self.bot.guild_id,)
+            )
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+    async def _leaderboard_embeds(self) -> list[discord.Embed]:
+        """Build server-wide Top 10 rankings from source-of-truth records."""
+        db = self.bot.database.connection
+        embeds = []
+
+        # Registered regional Pokédex completion. A dex enters the denominator
+        # only after a trainer has entries in it, matching profile semantics.
+        async with self.bot.database.lock:
+            cursor = await db.execute(
+                "SELECT user_id, game_id, dex_id, "
+                "COUNT(DISTINCT CASE WHEN status='registered' THEN national_dex_number END) AS registered "
+                "FROM pokemon_collection_dex_entries GROUP BY user_id, game_id, dex_id"
+            )
+            dex_rows = [dict(row) for row in await cursor.fetchall()]
+            cursor = await db.execute("SELECT discord_user_id, username FROM users")
+            names = {int(row["discord_user_id"]): row["username"] for row in await cursor.fetchall()}
+
+        per_user = {}
+        for row in dex_rows:
+            module = self.bot.games.get(row["game_id"])
+            if module is None:
+                continue
+            definitions = {item["id"]: item for item in getattr(module, "pokedexes", ())}
+            definition = definitions.get(row["dex_id"])
+            api_id = definition.get("api_id") if definition else (module.pokedex_ids[0] if module.pokedex_ids else None)
+            if api_id is None:
+                continue
+            try:
+                total = await self.bot.pokemon_api.pokedex_total(api_id)
+            except Exception:
+                logger.exception("Could not load Pokédex total for leaderboard: %s/%s", row["game_id"], row["dex_id"])
+                continue
+            user_id = int(row["user_id"])
+            aggregate = per_user.setdefault(user_id, {"registered": 0, "total": 0, "dexes": 0})
+            aggregate["registered"] += int(row["registered"] or 0)
+            aggregate["total"] += int(total or 0)
+            aggregate["dexes"] += 1
+
+        dex_ranked = []
+        for user_id, data in per_user.items():
+            if data["registered"] < 50 or not data["total"]:
+                continue
+            percent = min(100.0, data["registered"] * 100.0 / data["total"])
+            dex_ranked.append((percent, data["registered"], data["total"], data["dexes"], user_id))
+        dex_ranked.sort(key=lambda item: (-item[0], -item[1], names.get(item[4], "").casefold()))
+        embed = discord.Embed(title="📖 Pokédex Completion", colour=discord.Colour.green(),
+                              description="Top 10 trainers by registered regional Pokédex completion. Self-reported progress; minimum 50 entries.")
+        lines = []
+        for index, (percent, registered, total, dexes, user_id) in enumerate(dex_ranked[:10], 1):
+            medal = ("🥇", "🥈", "🥉")[index - 1] if index <= 3 else f"`{index}.`"
+            lines.append(f"{medal} <@{user_id}> · **{percent:.1f}%** · {registered:,}/{total:,} · {dexes} Pokédex(es)")
+        embed.description = (embed.description or "") + "\n\n" + ("\n".join(lines) if lines else "No qualifying trainers yet.")
+        embeds.append(embed)
+
+        async with self.bot.database.lock:
+            cursor = await db.execute(
+                "SELECT participant_id, COUNT(*) AS completed FROM ("
+                " SELECT l.owner_id AS participant_id FROM trades t "
+                " JOIN listings l ON l.id=t.listing_id WHERE t.status='completed' "
+                " UNION ALL "
+                " SELECT o.offeror_id AS participant_id FROM trades t "
+                " JOIN offers o ON o.id=t.accepted_offer_id WHERE t.status='completed'"
+                ") GROUP BY participant_id ORDER BY completed DESC, participant_id ASC LIMIT 10"
+            )
+            trade_rows = await cursor.fetchall()
+        embed = discord.Embed(title="🔄 Most Trades Completed", colour=discord.Colour.blurple(),
+                              description="Successfully completed trades. Both participants receive credit.")
+        lines = []
+        for index, row in enumerate(trade_rows, 1):
+            medal = ("🥇", "🥈", "🥉")[index - 1] if index <= 3 else f"`{index}.`"
+            lines.append(f"{medal} <@{int(row['participant_id'])}> · **{int(row['completed']):,} trades**")
+        embed.description += "\n\n" + ("\n".join(lines) if lines else "No completed trades yet.")
+        embeds.append(embed)
+
+        async with self.bot.database.lock:
+            cursor = await db.execute(
+                "SELECT to_user_id, AVG(rating) AS average, COUNT(*) AS reviews "
+                "FROM trade_feedback GROUP BY to_user_id HAVING COUNT(*) >= 5 "
+                "ORDER BY average DESC, reviews DESC, to_user_id ASC LIMIT 10"
+            )
+            rating_rows = await cursor.fetchall()
+        embed = discord.Embed(title="⭐ Highest Trader Rating", colour=discord.Colour.gold(),
+                              description="Average feedback received; minimum five completed-trade reviews.")
+        lines = []
+        for index, row in enumerate(rating_rows, 1):
+            medal = ("🥇", "🥈", "🥉")[index - 1] if index <= 3 else f"`{index}.`"
+            lines.append(f"{medal} <@{int(row['to_user_id'])}> · **{float(row['average']):.2f}/5** · {int(row['reviews'])} reviews")
+        embed.description += "\n\n" + ("\n".join(lines) if lines else "No qualifying trainers yet.")
+        embeds.append(embed)
+
+        stamp = discord.utils.utcnow().strftime("%Y-%m-%d %H:%M UTC")
+        for item in embeds:
+            item.set_footer(text=f"PokéExchange • Updated {stamp} • Refreshes every 30 minutes")
+        return embeds
+
+    async def refresh_leaderboards(self) -> None:
+        settings = await self._leaderboard_settings()
+        if not settings:
+            return
+        channel = self.bot.get_channel(int(settings["channel_id"]))
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(int(settings["channel_id"]))
+            except discord.HTTPException:
+                logger.warning("Leaderboard channel %s is unavailable.", settings["channel_id"])
+                return
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            logger.warning("Configured leaderboard destination is not a text channel.")
+            return
+        embeds = await self._leaderboard_embeds()
+        keys = ("dex_message_id", "trades_message_id", "rating_message_id")
+        new_ids = {}
+        for key, embed in zip(keys, embeds):
+            message = None
+            if settings.get(key):
+                try:
+                    message = await channel.fetch_message(int(settings[key]))
+                except discord.NotFound:
+                    message = None
+                except discord.HTTPException:
+                    logger.exception("Could not fetch leaderboard message %s.", settings[key])
+                    continue
+            try:
+                if message is None:
+                    message = await channel.send(embed=embed)
+                else:
+                    await message.edit(embed=embed)
+                new_ids[key] = message.id
+            except discord.Forbidden:
+                logger.error("Missing permission to publish leaderboard in channel %s.", channel.id)
+                return
+            except discord.HTTPException:
+                logger.exception("Could not publish leaderboard message %s.", key)
+                continue
+        if new_ids:
+            async with self.bot.database.lock:
+                await self.bot.database.connection.execute(
+                    "UPDATE leaderboard_settings SET dex_message_id=COALESCE(?, dex_message_id), "
+                    "trades_message_id=COALESCE(?, trades_message_id), "
+                    "rating_message_id=COALESCE(?, rating_message_id), updated_at=CURRENT_TIMESTAMP "
+                    "WHERE guild_id=?",
+                    (new_ids.get("dex_message_id"), new_ids.get("trades_message_id"),
+                     new_ids.get("rating_message_id"), self.bot.guild_id),
+                )
+                await self.bot.database.connection.commit()
+
+    @app_commands.command(name="set-leaderboard-channel", description="Configure the PokéExchange leaderboard channel.")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def set_leaderboard_channel(self, interaction: discord.Interaction, channel: discord.TextChannel) -> None:
+        async with self.bot.database.lock:
+            await self.bot.database.connection.execute(
+                "INSERT INTO leaderboard_settings (guild_id, channel_id) VALUES (?, ?) "
+                "ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id, "
+                "dex_message_id=NULL, trades_message_id=NULL, rating_message_id=NULL, updated_at=CURRENT_TIMESTAMP",
+                (self.bot.guild_id, channel.id),
+            )
+            await self.bot.database.connection.commit()
+        await interaction.response.send_message(
+            f"Leaderboard channel set to {channel.mention}. Publishing the three leaderboards now.",
+            ephemeral=True,
+        )
+        await self.refresh_leaderboards()
+
+    @app_commands.command(name="update-leaderboards", description="Refresh all PokéExchange leaderboards immediately.")
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def update_leaderboards_command(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not await self._leaderboard_settings():
+            await interaction.followup.send("Configure a channel first with `/trade set-leaderboard-channel`.", ephemeral=True)
+            return
+        await self.refresh_leaderboards()
+        await interaction.followup.send("Leaderboard refresh requested.", ephemeral=True)
+
+    @tasks.loop(minutes=30)
+    async def leaderboard_worker(self) -> None:
+        try:
+            await self.refresh_leaderboards()
+        except Exception:
+            logger.exception("Unexpected error refreshing PokéExchange leaderboards.")
+
+    @leaderboard_worker.before_loop
+    async def before_leaderboard_worker(self) -> None:
+        await self.bot.wait_until_ready()
+
+    @tasks.loop(minutes=1)
     async def expiration_worker(self) -> None:
         expired = await self.listings.expire_due()
         for row in expired:
             listing = await self.listings.get_listing(row["id"])
             if listing:
                 await self.refresh_public_listing(listing, remove_controls=True, status="expired")
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT listing_id FROM giveaways WHERE status = 'accepting' AND entries_close_at <= ?",
+                (datetime.now(timezone.utc).isoformat(),),
+            )
+            due_giveaways = [row["listing_id"] for row in await cursor.fetchall()]
+        for listing_id in due_giveaways:
+            try:
+                result = await self.listings.draw_giveaway_winner(listing_id)
+                if result:
+                    await self.notify_giveaway_winner(listing_id, result)
+                else:
+                    listing = await self.listings.get_listing(listing_id)
+                    if listing:
+                        await self.refresh_public_listing(listing, remove_controls=True, status="closed")
+            except ValueError:
+                pass
         if expired:
             logger.info("Expired %s listing(s).", len(expired))
 

@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS offers (
         status IN ('pending', 'accepted', 'declined', 'withdrawn', 'countered', 'cancelled')
     ),
     message TEXT,
+    trade_mode TEXT NOT NULL DEFAULT 'keep' CHECK (trade_mode IN ('keep', 'touch')),
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (listing_id) REFERENCES listings(id),
@@ -132,4 +133,91 @@ CREATE TABLE IF NOT EXISTS pokemon_api_cache (
     cache_key TEXT PRIMARY KEY,
     payload TEXT NOT NULL,
     fetched_at TEXT NOT NULL
+);
+
+
+-- Random-draw giveaway state and auditable entry/draw history.
+CREATE TABLE IF NOT EXISTS giveaways (
+    listing_id TEXT PRIMARY KEY,
+    entries_close_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'accepting' CHECK (status IN ('accepting','awaiting_claim','claimed','closed')),
+    current_winner_id INTEGER,
+    winner_deadline TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (listing_id) REFERENCES listings(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS giveaway_entries (
+    listing_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    entered_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    excluded INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (listing_id, user_id),
+    FOREIGN KEY (listing_id) REFERENCES listings(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(discord_user_id)
+);
+CREATE TABLE IF NOT EXISTS giveaway_draws (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    listing_id TEXT NOT NULL,
+    winner_id INTEGER NOT NULL,
+    draw_number INTEGER NOT NULL,
+    drawn_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    outcome TEXT NOT NULL DEFAULT 'pending' CHECK (outcome IN ('pending','claimed','no_response','redrawn')),
+    FOREIGN KEY (listing_id) REFERENCES listings(id) ON DELETE CASCADE,
+    FOREIGN KEY (winner_id) REFERENCES users(discord_user_id)
+);
+
+-- User profile presentation and self-managed Pokémon collection progress.
+CREATE TABLE IF NOT EXISTS user_profiles (
+    user_id INTEGER PRIMARY KEY,
+    description TEXT NOT NULL DEFAULT '',
+    favorite_pokemon TEXT,
+    favorite_game TEXT,
+    favorite_type TEXT,
+    public_profile INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (user_id) REFERENCES users(discord_user_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS pokemon_collection_entries (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    game_id TEXT NOT NULL,
+    pokemon_name TEXT NOT NULL,
+    national_dex_number INTEGER NOT NULL,
+    game_dex_number INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('registered', 'owned')),
+    shiny INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (user_id, game_id, national_dex_number, status),
+    FOREIGN KEY (user_id) REFERENCES users(discord_user_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_collection_user_game
+    ON pokemon_collection_entries(user_id, game_id);
+
+
+-- PokéExchange persistent leaderboard message configuration.
+CREATE TABLE IF NOT EXISTS leaderboard_settings (
+    guild_id INTEGER PRIMARY KEY,
+    channel_id INTEGER NOT NULL,
+    dex_message_id INTEGER,
+    trades_message_id INTEGER,
+    rating_message_id INTEGER,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+
+-- Giveaway feedback is deliberately separate from trade reputation and leaderboards.
+CREATE TABLE IF NOT EXISTS giveaway_feedback (
+    id TEXT PRIMARY KEY,
+    listing_id TEXT NOT NULL,
+    from_user_id INTEGER NOT NULL,
+    to_user_id INTEGER NOT NULL,
+    rating INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
+    comment TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (listing_id, from_user_id),
+    FOREIGN KEY (listing_id) REFERENCES listings(id) ON DELETE CASCADE,
+    FOREIGN KEY (from_user_id) REFERENCES users(discord_user_id),
+    FOREIGN KEY (to_user_id) REFERENCES users(discord_user_id)
 );
