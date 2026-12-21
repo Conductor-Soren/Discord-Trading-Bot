@@ -2,6 +2,8 @@
 
 Game releases are separate selectable collections. Regional Pokédexes are
 tracked independently; National Pokédexes are intentionally excluded.
+Trading eligibility is separate from collection tracking: older titles remain
+available for Pokédex progress but cannot host or receive new trade listings.
 Optional DLC Pokédexes only enter a trainer's aggregate denominator after
 the trainer starts tracking entries in that DLC dex.
 """
@@ -58,6 +60,21 @@ APPROVED_POKEMON_GAMES = [
     ("pokemon-legends-za", "Pokémon Legends: Z-A", ("lumiose-city",), 0x39A96B),
 ]
 
+# Games available for actual server trading. Earlier titles remain selectable
+# for collection tracking, but cannot create or receive new trade listings.
+TRADING_ENABLED_GAME_IDS = {
+    "pokemon-lets-go-pikachu",
+    "pokemon-lets-go-eevee",
+    "pokemon-sword",
+    "pokemon-shield",
+    "pokemon-brilliant-diamond",
+    "pokemon-shining-pearl",
+    "pokemon-legends-arceus",
+    "pokemon-scarlet",
+    "pokemon-violet",
+    "pokemon-legends-za",
+}
+
 def _dex(dex_id, name, api_id, optional=False):
     return {"id": dex_id, "name": name, "api_id": api_id, "optional": optional}
 
@@ -109,6 +126,7 @@ def build_pokemon_modules(api):
         module = PokemonModule(game_id=game_id, display_name=name, pokedex_ids=pokedex_ids, color=color)
         module.attach_api(api)
         module.pokedexes = GAME_POKEDEXES[game_id]
+        module.trading_enabled = game_id in TRADING_ENABLED_GAME_IDS
         modules.append(module)
 
     # Preserve legacy database references without offering the old generic game.

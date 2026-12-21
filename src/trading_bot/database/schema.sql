@@ -174,6 +174,8 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     favorite_game TEXT,
     favorite_type TEXT,
     public_profile INTEGER NOT NULL DEFAULT 1,
+    wishlist_notifications INTEGER NOT NULL DEFAULT 1,
+    wishlist_public INTEGER NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (user_id) REFERENCES users(discord_user_id) ON DELETE CASCADE
 );
@@ -220,4 +222,29 @@ CREATE TABLE IF NOT EXISTS giveaway_feedback (
     FOREIGN KEY (listing_id) REFERENCES listings(id) ON DELETE CASCADE,
     FOREIGN KEY (from_user_id) REFERENCES users(discord_user_id),
     FOREIGN KEY (to_user_id) REFERENCES users(discord_user_id)
+);
+
+
+-- User-managed Pokémon wishlist and one-time listing match notifications.
+CREATE TABLE IF NOT EXISTS user_wishlist (
+    id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    game_id TEXT NOT NULL DEFAULT '*',
+    species_slug TEXT NOT NULL,
+    pokemon_name TEXT NOT NULL,
+    form TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, game_id, species_slug, form),
+    FOREIGN KEY (user_id) REFERENCES users(discord_user_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_user_wishlist_match
+    ON user_wishlist(game_id, species_slug);
+
+CREATE TABLE IF NOT EXISTS wishlist_notifications (
+    listing_id TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (listing_id, user_id),
+    FOREIGN KEY (listing_id) REFERENCES listings(id) ON DELETE CASCADE,
+    FOREIGN KEY (user_id) REFERENCES users(discord_user_id) ON DELETE CASCADE
 );

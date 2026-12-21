@@ -21,6 +21,35 @@ async def game_autocomplete(interaction: discord.Interaction, current: str):
 
 
 
+async def trading_game_autocomplete(interaction: discord.Interaction, current: str):
+    """Only offer games that are eligible for actual Pokémon trading."""
+    modules = [
+        module for module in interaction.client.games.all()
+        if getattr(module, "selectable", True)
+        and getattr(module, "trading_enabled", False)
+    ]
+    return [
+        app_commands.Choice(name=module.display_name, value=module.game_id)
+        for module in modules
+        if current.casefold() in module.display_name.casefold()
+        or current.casefold() in module.game_id.casefold()
+    ][:25]
+
+
+async def wishlist_dex_autocomplete(interaction: discord.Interaction, current: str):
+    """Offer the regional and DLC Pokédexes for the selected trading game."""
+    game_id = getattr(interaction.namespace, "game", None)
+    if not game_id:
+        return []
+    dexes = GAME_POKEDEXES.get(game_id, ())
+    return [
+        app_commands.Choice(name=dex["name"], value=dex["id"])
+        for dex in dexes
+        if current.casefold() in dex["name"].casefold()
+        or current.casefold() in dex["id"].casefold()
+    ][:25]
+
+
 class ProfileEditModal(discord.ui.Modal, title="Edit your community profile"):
     description = discord.ui.TextInput(
         label="Profile description", style=discord.TextStyle.paragraph,
@@ -70,6 +99,42 @@ class CollectionGamePager(discord.ui.View):
         await interaction.response.edit_message(embeds=[self.embeds[self.index]], view=self)
 
 
+class WishlistPager(discord.ui.View):
+    def __init__(self, owner_id: int, title: str, entries: list[str]):
+        super().__init__(timeout=180)
+        self.owner_id, self.title, self.entries, self.page = owner_id, title, entries, 0
+        self.total_pages = max(1, (len(entries) + 9) // 10)
+        self._sync()
+
+    def _sync(self):
+        self.previous.disabled = self.page == 0
+        self.next.disabled = self.page >= self.total_pages - 1
+
+    def embed(self):
+        chunk = self.entries[self.page * 10:(self.page + 1) * 10]
+        e = discord.Embed(title=self.title, description="\n".join(chunk), colour=discord.Colour.blurple())
+        e.set_footer(text=f"Page {self.page + 1} of {self.total_pages} · {len(self.entries)} Pokémon")
+        return e
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("These controls belong to the person who opened the list.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary)
+    async def previous(self, interaction, button):
+        self.page -= 1
+        self._sync()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.primary)
+    async def next(self, interaction, button):
+        self.page += 1
+        self._sync()
+        await interaction.response.edit_message(embed=self.embed(), view=self)
+
+
 class UserProfiles(commands.GroupCog, group_name="user", group_description="View and manage community profiles."):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -80,6 +145,9 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
                 "INSERT INTO users (discord_user_id, username) VALUES (?, ?) "
                 "ON CONFLICT(discord_user_id) DO UPDATE SET username=excluded.username, updated_at=CURRENT_TIMESTAMP",
                 (user.id, user.name),
+            )
+            await self.bot.database.connection.execute(
+                "INSERT OR IGNORE INTO user_profiles (user_id) VALUES (?)", (user.id,)
             )
             await self.bot.database.connection.commit()
 
@@ -150,6 +218,20 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
         embed.add_field(name="Reputation", value=f"Rating: **{rating}**\nReviews: **{data['reviews']}**", inline=True)
         giveaway_rating = f"{data['giveaway_average']:.2f}/5" if data["giveaway_average"] is not None else "No giveaway reviews"
         embed.add_field(name="Giveaway Feedback (separate)", value=f"Rating: **{giveaway_rating}**\nReviews: **{data['giveaway_reviews']}**", inline=True)
+        async with self.bot.database.lock:
+            wishlist_cursor = await self.bot.database.connection.execute(
+                "SELECT w.pokemon_name, w.form, w.game_id, g.display_name "
+                "FROM user_wishlist w LEFT JOIN games g ON g.game_id=w.game_id "
+                "WHERE w.user_id=? ORDER BY w.pokemon_name COLLATE NOCASE LIMIT 12", (target.id,)
+            )
+            wishlist_rows = await wishlist_cursor.fetchall()
+        if wishlist_rows:
+            wishlist_lines = []
+            for entry in wishlist_rows:
+                game_label = entry["display_name"] or "Any supported game" if entry["game_id"] != "*" else "Any supported game"
+                form_label = f" ({entry['form']})" if entry["form"] else ""
+                wishlist_lines.append(f"• **{entry['pokemon_name']}{form_label}** · {game_label}")
+            embed.add_field(name="Looking For", value="\n".join(wishlist_lines)[:1024], inline=False)
         if data["dex_total"]:
             def overall_line(label: str, count: int, percent: int) -> str:
                 filled = min(12, round(percent * 12 / 100))
@@ -225,6 +307,194 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
             available = ", ".join(d["id"] for d in dexes)
             raise ValueError(f"Unknown Pokédex '{dex_key}'. Available for this game: {available}.")
         return dexes[0]
+
+    @app_commands.command(name="looking-for-add", description="Add a Pokémon to your Looking For wishlist.")
+    @app_commands.describe(
+        pokemon="Names or Dex numbers/ranges; add |Form, e.g. 158|Alolan or Ninetales|Alolan",
+        game="Leave blank to accept matches from any supported game",
+        dex="Optional regional or DLC Pokédex; numeric entries use this Dex's numbering",
+    )
+    @app_commands.autocomplete(game=trading_game_autocomplete, dex=wishlist_dex_autocomplete)
+    async def looking_for_add(
+        self, interaction: discord.Interaction, pokemon: str,
+        game: str | None = None, dex: str | None = None,
+    ) -> None:
+        await self.ensure_user(interaction.user)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        if not pokemon.strip():
+            await interaction.followup.send(
+                "Enter Pokémon names or Pokédex numbers. Add a form with `|`, for example `158|Alolan` or `Ninetales|Alolan`. Ranges such as `1-151` are also supported.",
+                ephemeral=True,
+            )
+            return
+        if game and not getattr(self.bot.games.get(game), "trading_enabled", False):
+            await interaction.followup.send(
+                "That game isn't enabled for trading. Looking For matches use the same game list as trading.",
+                ephemeral=True,
+            )
+            return
+        selected_dex = None
+        dex_ids = None
+        if dex and not game:
+            await interaction.followup.send("Choose a game before selecting a regional or DLC Pokédex.", ephemeral=True)
+            return
+        if game:
+            try:
+                selected_dex = self.get_game_dex(game, dex)
+            except ValueError as exc:
+                await interaction.followup.send(str(exc), ephemeral=True)
+                return
+            if selected_dex.get("api_id") is None:
+                await interaction.followup.send("That Pokédex doesn't support numeric lookup.", ephemeral=True)
+                return
+            dex_ids = (int(selected_dex["api_id"]),)
+        try:
+            resolved = await self.bot.pokemon_api.resolve_wishlist_many(pokemon, dex_ids)
+        except ValueError as exc:
+            await interaction.followup.send(str(exc), ephemeral=True)
+            return
+        except Exception:
+            await interaction.followup.send(
+                "Pokémon data is temporarily unavailable. Please try again shortly.",
+                ephemeral=True,
+            )
+            return
+
+        game_id = game or "*"
+        added = 0
+        already_present = 0
+        async with self.bot.database.lock:
+            for entry in resolved:
+                cursor = await self.bot.database.connection.execute(
+                    "INSERT OR IGNORE INTO user_wishlist "
+                    "(id,user_id,game_id,species_slug,pokemon_name,form) VALUES (?,?,?,?,?,?)",
+                    (uuid.uuid4().hex, interaction.user.id, game_id, entry["species_slug"],
+                     entry["pokemon_name"], entry.get("form", "")),
+                )
+                if cursor.rowcount:
+                    added += 1
+                else:
+                    already_present += 1
+            await self.bot.database.connection.commit()
+
+        game_label = self.bot.games.get(game).display_name if game else "any supported game"
+        dex_label = f" · {selected_dex['name']}" if selected_dex else ""
+        names = ", ".join(entry["pokemon_name"] for entry in resolved[:8])
+        if len(resolved) > 8:
+            names += f", and {len(resolved) - 8} more"
+        await interaction.followup.send(
+            f"Added **{added}** Pokémon to your Looking For list for **{game_label}**{dex_label}. "
+            f"Already listed: **{already_present}**.\n"
+            f"Entries: {names}\n"
+            "I'll ping you when matching listings are posted.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="looking-for-remove", description="Remove a Pokémon from your Looking For wishlist.")
+    @app_commands.describe(pokemon="Pokémon species name", game="Game scope; leave blank to remove the any-game entry")
+    @app_commands.autocomplete(game=trading_game_autocomplete)
+    async def looking_for_remove(
+        self, interaction: discord.Interaction, pokemon: str,
+        game: str | None = None,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        query = pokemon.strip().lower().replace(" ", "-")
+        try:
+            resolved = await self.bot.pokemon_api._cached_json(
+                f"pokemon:{query}", f"https://pokeapi.co/api/v2/pokemon/{query}/"
+            )
+            species_slug = str((resolved.get("species") or {}).get("name") or query)
+        except Exception:
+            species_slug = query
+        game_id = game or "*"
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "DELETE FROM user_wishlist WHERE user_id=? AND game_id=? AND species_slug=?",
+                (interaction.user.id, game_id, species_slug),
+            )
+            removed = cursor.rowcount
+            await self.bot.database.connection.commit()
+        message = "Removed that Pokémon from your Looking For list." if removed else "I couldn't find that Pokémon entry on your Looking For list."
+        await interaction.followup.send(message, ephemeral=True)
+
+    @app_commands.command(name="looking-for-list", description="Browse a trainer's Looking For wishlist.")
+    @app_commands.describe(user="Optional trainer; leave blank for your own list", game="Trading game", dex="Optional regional or DLC Pokédex")
+    @app_commands.autocomplete(game=trading_game_autocomplete, dex=wishlist_dex_autocomplete)
+    async def looking_for_list(self, interaction: discord.Interaction, game: str,
+                               user: discord.Member | None = None, dex: str | None = None) -> None:
+        target = user or interaction.user
+        module = self.bot.games.get(game)
+        if not getattr(module, "trading_enabled", False):
+            await interaction.response.send_message("Choose a game enabled for trading.", ephemeral=True)
+            return
+        dex_name = "All Pokédexes"
+        if dex:
+            try:
+                selected = self.get_game_dex(game, dex)
+            except ValueError as exc:
+                await interaction.response.send_message(str(exc), ephemeral=True)
+                return
+            dex_name = selected["name"]
+            api_id = selected.get("api_id")
+        else:
+            api_id = None
+        async with self.bot.database.lock:
+            cur = await self.bot.database.connection.execute(
+                "SELECT wishlist_public FROM user_profiles WHERE user_id=?", (target.id,))
+            profile = await cur.fetchone()
+            if target.id != interaction.user.id and (profile is None or not profile["wishlist_public"]):
+                await interaction.response.send_message("That trainer's wishlist is private.", ephemeral=True)
+                return
+            cur = await self.bot.database.connection.execute(
+                "SELECT pokemon_name,species_slug,form FROM user_wishlist WHERE user_id=? "
+                "AND (game_id=? OR game_id='*') ORDER BY pokemon_name COLLATE NOCASE",
+                (target.id, game))
+            rows = await cur.fetchall()
+        if api_id:
+            try:
+                data = await self.bot.pokemon_api._cached_json(
+                    f"pokedex:{api_id}", f"https://pokeapi.co/api/v2/pokedex/{api_id}/")
+                species = {x["pokemon_species"]["name"] for x in data.get("pokemon_entries", [])}
+                rows = [r for r in rows if r["species_slug"] in species]
+            except Exception:
+                await interaction.response.send_message("Pokédex data is temporarily unavailable.", ephemeral=True)
+                return
+        entries, seen = [], set()
+        for row in rows:
+            if row["species_slug"] in seen:
+                continue
+            seen.add(row["species_slug"])
+            suffix = f" ({row['form']})" if row["form"] else ""
+            entries.append(f"• **{row['pokemon_name']}{suffix}**")
+        if not entries:
+            await interaction.response.send_message("No wishlist Pokémon found for that selection.", ephemeral=True)
+            return
+        pager = WishlistPager(interaction.user.id, f"{target.display_name}'s Looking For List · {module.display_name} · {dex_name}", entries)
+        await interaction.response.send_message(embed=pager.embed(), view=pager, ephemeral=(target.id == interaction.user.id))
+
+    @app_commands.command(name="wishlist-visibility", description="Set whether other trainers can view your Looking For list.")
+    @app_commands.choices(visibility=[app_commands.Choice(name="Public", value="public"), app_commands.Choice(name="Private", value="private")])
+    async def wishlist_visibility(self, interaction: discord.Interaction, visibility: app_commands.Choice[str]) -> None:
+        await self.ensure_user(interaction.user)
+        value = int(visibility.value == "public")
+        async with self.bot.database.lock:
+            await self.bot.database.connection.execute(
+                "UPDATE user_profiles SET wishlist_public=?, updated_at=CURRENT_TIMESTAMP WHERE user_id=?",
+                (value, interaction.user.id))
+            await self.bot.database.connection.commit()
+        await interaction.response.send_message(f"Your Looking For list is now **{visibility.value}**.", ephemeral=True)
+
+    @app_commands.command(name="wishlist-notifications", description="Turn automatic Looking For match pings on or off.")
+    async def wishlist_notifications(self, interaction: discord.Interaction, enabled: bool) -> None:
+        await self.ensure_user(interaction.user)
+        async with self.bot.database.lock:
+            await self.bot.database.connection.execute(
+                "UPDATE user_profiles SET wishlist_notifications=?, updated_at=CURRENT_TIMESTAMP WHERE user_id=?",
+                (int(enabled), interaction.user.id),
+            )
+            await self.bot.database.connection.commit()
+        state = "on" if enabled else "off"
+        await interaction.response.send_message(f"Automatic Looking For notifications are now **{state}**. Your wishlist entries are unchanged.", ephemeral=True)
 
     @app_commands.command(name="collection-dexes", description="List the Pokédexes available for a game.")
     @app_commands.autocomplete(game=game_autocomplete)

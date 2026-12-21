@@ -66,16 +66,15 @@ class TradingBot(commands.Bot):
             while not self.is_closed():
                 listings, giveaways = await self._presence_counts()
                 statuses = [
-                    f"{listings} active listings" if listings else "Waiting for the next great trade!",
-                    f"{giveaways} active giveaways" if giveaways else "Watching for the next giveaway",
-                    "the community leaderboards",
-                    "trainers complete their Pokédex",
-                    "over the trading hub",
+                    f"Watching {listings} active listings" if listings else "Waiting for the next great trade!",
+                    f"Watching {giveaways} active giveaways" if giveaways else "Watching for the next giveaway",
+                    "Watching the community leaderboards",
+                    "Watching trainers complete their Pokédex",
+                    "Watching over the trading hub",
                 ]
-                activity = discord.Activity(
-                    type=discord.ActivityType.watching,
-                    name=statuses[index % len(statuses)],
-                )
+                # Use a custom activity so every phrase is displayed exactly as
+                # written instead of relying on Discord's activity-type prefix.
+                activity = discord.CustomActivity(name=statuses[index % len(statuses)])
                 await self.change_presence(activity=activity)
                 index += 1
                 await asyncio.sleep(45)

@@ -106,6 +106,92 @@ class PokemonAPI:
             "pokemon_api_id": pokemon.get("id"),
         }
 
+    async def resolve_wishlist_many(self, expression: str, pokedex_ids: tuple[int, ...] | None = None) -> list[dict]:
+        """Resolve wishlist entries; optional forms use `number|form` or `name|form`."""
+        tokens = [token.strip() for token in expression.split(",") if token.strip()]
+        if not tokens:
+            raise ValueError("Enter Pokémon names, Pokédex numbers, or ranges such as 1-151,25,133.")
+        if len(tokens) > 100:
+            raise ValueError("Please add no more than 100 entries at once.")
+
+        requested_numbers: set[int] = set()
+        requested_names: list[tuple[str, str]] = []
+        number_forms: dict[int, str] = {}
+        for token in tokens:
+            base, separator, raw_form = token.partition("|")
+            base = base.strip()
+            form = raw_form.strip() if separator else ""
+            if separator and not form:
+                raise ValueError(f"Add a form after the `|` in '{token}', for example `158|Alolan`.")
+            if re.fullmatch(r"\\d+", base):
+                number = int(base)
+                requested_numbers.add(number)
+                if form:
+                    number_forms[number] = form
+            elif re.fullmatch(r"\\d+\\s*-\\s*\\d+", base):
+                if form:
+                    raise ValueError("Forms must be attached to a single Pokémon number or name, not a range.")
+                start, end = [int(part.strip()) for part in base.split("-", 1)]
+                if start < 1 or end < start or end - start > 500:
+                    raise ValueError("Ranges must be ascending and contain no more than 501 Pokémon.")
+                requested_numbers.update(range(start, end + 1))
+            else:
+                requested_names.append((base.lower().replace(" ", "-"), form))
+
+        if any(number < 1 for number in requested_numbers):
+            raise ValueError("Pokédex numbers must be greater than zero.")
+
+        results_by_id: dict[tuple[str, str], dict] = {}
+        if requested_numbers:
+            species_by_id = {}
+            if pokedex_ids:
+                for pokedex_id in pokedex_ids:
+                    dex = await self._cached_json(
+                        f"pokedex:{pokedex_id}", f"{BASE_URL}/pokedex/{pokedex_id}/"
+                    )
+                    for entry in dex.get("pokemon_entries", []):
+                        species_by_id.setdefault(int(entry["entry_number"]), entry["pokemon_species"]["name"])
+                number_label = "selected Pokédex"
+            else:
+                listing = await self._cached_json(
+                    "pokemon-species:list:2000", f"{BASE_URL}/pokemon-species?limit=2000"
+                )
+                for item in listing.get("results", []):
+                    url_id = item.get("url", "").rstrip("/").rsplit("/", 1)[-1]
+                    if url_id.isdigit():
+                        species_by_id[int(url_id)] = item["name"]
+                number_label = "National Pokédex"
+            missing = sorted(number for number in requested_numbers if number not in species_by_id)
+            if missing:
+                preview = ", ".join(str(number) for number in missing[:12])
+                suffix = "…" if len(missing) > 12 else ""
+                raise ValueError(f"These numbers aren't in the {number_label}: {preview}{suffix}")
+            for number in requested_numbers:
+                slug = species_by_id[number]
+                form = number_forms.get(number, "")
+                results_by_id[(slug, form.casefold())] = {
+                    "species_slug": slug,
+                    "pokemon_name": slug.replace("-", " ").title(),
+                    "form": form,
+                    "national_dex_number": number,
+                }
+
+        for name, form in requested_names:
+            species = await self._cached_json(
+                f"pokemon-species:{name}", f"{BASE_URL}/pokemon-species/{name}/"
+            )
+            number = int(species.get("id") or 0)
+            slug = str(species.get("name") or name)
+            if not number:
+                raise ValueError(f"Pokémon species '{name}' could not be identified.")
+            results_by_id[(slug, form.casefold())] = {
+                "species_slug": slug,
+                "pokemon_name": slug.replace("-", " ").title(),
+                "form": form,
+                "national_dex_number": number,
+            }
+        return sorted(results_by_id.values(), key=lambda entry: (entry["national_dex_number"], entry["form"].casefold()))
+
     async def resolve_many(self, pokedex_ids: tuple[int, ...], expression: str) -> list[dict]:
         """Resolve comma-separated Pokédex numbers and inclusive ranges."""
         entries_by_number: dict[int, dict] = {}

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import copy
 import logging
 import re
 import uuid
@@ -11,6 +12,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from trading_bot.services import ListingService, OfferService
+from trading_bot.games.pokemon.catalog import GAME_POKEDEXES
 
 logger = logging.getLogger(__name__)
 
@@ -80,9 +82,20 @@ def listing_embed(listing: dict, game_module, status: str | None = None) -> disc
         embed.add_field(name="Looking for", value="Open to reasonable offers", inline=False)
     elif listing["listing_type"] == "giveaway":
         embed.add_field(name="Giveaway", value="Random draw • Enter before the deadline", inline=False)
-    first_pokemon = next((x["data"] for x in listing["items"] if x["data"].get("image_url")), None)
-    if first_pokemon:
-        embed.set_thumbnail(url=first_pokemon["image_url"])
+    # Prefer a regional/form-specific sprite when a listing contains multiple
+    # Pokémon. Otherwise the first ordinary species could mask the requested
+    # form's artwork in the single Discord embed thumbnail.
+    image_items = [
+        x["data"] for x in listing["items"]
+        if x["data"].get("image_url")
+    ]
+    thumbnail_pokemon = next(
+        (item for item in image_items if item.get("form") or item.get("form_slug")),
+        image_items[0] if image_items else None,
+    )
+    if thumbnail_pokemon:
+        logger.info("Rendering listing thumbnail: listing_id=%s species=%s form=%s form_slug=%s pokemon_api_id=%s image_url=%s", listing.get("id"), thumbnail_pokemon.get("species"), thumbnail_pokemon.get("form"), thumbnail_pokemon.get("form_slug"), thumbnail_pokemon.get("pokemon_api_id"), thumbnail_pokemon["image_url"])
+        embed.set_thumbnail(url=thumbnail_pokemon["image_url"])
     embed.add_field(name="Game", value=listing["game_name"], inline=True)
     embed.add_field(name="Posted by", value=f"<@{listing['owner_id']}>", inline=True)
     current_status = status or listing["status"]
@@ -149,6 +162,12 @@ class ListingEditModal(discord.ui.Modal):
                 self.add_item(item)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not getattr(self.game_module, "trading_enabled", False):
+            await interaction.response.send_message(
+                "Trading is disabled for this game. Older games remain available for Pokédex tracking.",
+                ephemeral=True,
+            )
+            return
         try:
             offering = await parse_bundle(self.offering_input.value, self.game_module) if self.offering_input else []
             requesting = await parse_bundle(self.requesting_input.value, self.game_module) if self.requesting_input else []
@@ -156,9 +175,6 @@ class ListingEditModal(discord.ui.Modal):
             days = int(self.expiry_input.value)
             if not 1 <= days <= 90:
                 raise ValueError("Expiration must be between 1 and 90 days.")
-            giveaway_hours = int(self.giveaway_hours_input.value) if self.giveaway_hours_input else None
-            if giveaway_hours is not None and not 1 <= giveaway_hours <= 720:
-                raise ValueError("Giveaway entry duration must be between 1 and 720 hours.")
         except (ValueError, TypeError) as exc:
             await interaction.response.send_message(f"Couldn't save the listing: {exc}", ephemeral=True)
             return
@@ -311,14 +327,14 @@ class OfferModal(discord.ui.Modal):
         self.offering_input = None
         self.requesting_input = None
         if parent_offer_id:
-            self.offering_input = discord.ui.TextInput(label="What are you offering? (one per line)", style=discord.TextStyle.paragraph, required=False, max_length=1000)
-            self.requesting_input = discord.ui.TextInput(label="What do you want in return? (one per line)", style=discord.TextStyle.paragraph, required=False, max_length=1000)
+            self.offering_input = discord.ui.TextInput(label="What are you offering? (one per line)", placeholder="25\nNinetales | form=Alolan", style=discord.TextStyle.paragraph, required=False, max_length=1000)
+            self.requesting_input = discord.ui.TextInput(label="What do you want in return? (one per line)", placeholder="25\nNinetales | form=Alolan", style=discord.TextStyle.paragraph, required=False, max_length=1000)
         elif listing_type == "trade":
-            self.offering_input = discord.ui.TextInput(label="What are you offering? (one per line)", placeholder="Any Pokémon you can offer", style=discord.TextStyle.paragraph, required=True, max_length=1000)
-            self.requesting_input = discord.ui.TextInput(label="Which listed Pokémon do you want?", placeholder="Only choose Pokémon from the host's listing", style=discord.TextStyle.paragraph, required=True, max_length=1000)
+            self.offering_input = discord.ui.TextInput(label="What are you offering? (one per line)", placeholder="25\nNinetales | form=Alolan", style=discord.TextStyle.paragraph, required=True, max_length=1000)
+            self.requesting_input = discord.ui.TextInput(label="Which listed Pokémon do you want?", placeholder="25\nNinetales | form=Alolan", style=discord.TextStyle.paragraph, required=True, max_length=1000)
         elif listing_type in {"open_offer", "request"}:
             label = "What are you offering? (one per line)" if listing_type == "open_offer" else "Which wishlist Pokémon can you provide?"
-            self.offering_input = discord.ui.TextInput(label=label, placeholder="Enter Pokédex numbers or names, one per line", style=discord.TextStyle.paragraph, required=True, max_length=1000)
+            self.offering_input = discord.ui.TextInput(label=label, placeholder="25\nNinetales | form=Alolan", style=discord.TextStyle.paragraph, required=True, max_length=1000)
         self.message_input = discord.ui.TextInput(
             label="Note (optional)", placeholder="Add a note for the listing owner",
             style=discord.TextStyle.paragraph, required=False, max_length=500,
@@ -743,20 +759,21 @@ class GiveawayView(discord.ui.View):
             await interaction.response.send_message(str(exc), ephemeral=True)
 
 class CreateListingModal(discord.ui.Modal):
-    def __init__(self, cog: "Trade", game_id: str, listing_type: str):
+    def __init__(self, cog: "Trade", game_id: str, listing_type: str, dex_id: str | None = None):
         super().__init__(title=f"Create {LISTING_TYPES[listing_type]} listing")
         self.cog = cog
         self.game_id = game_id
         self.listing_type = listing_type
+        self.dex_id = dex_id
         self.title_input = discord.ui.TextInput(label="Listing title", placeholder="Optional short title", required=False, max_length=100)
         self.offering_input = None
         self.requesting_input = None
         if listing_type in {"trade", "giveaway", "open_offer"}:
             label = "Offering (Pokédex number or name)"
-            self.offering_input = discord.ui.TextInput(label=label, placeholder="25\nPikachu", style=discord.TextStyle.paragraph, required=True, max_length=1000)
+            self.offering_input = discord.ui.TextInput(label=label, placeholder="25\nNinetales | form=Alolan", style=discord.TextStyle.paragraph, required=True, max_length=1000)
         if listing_type in {"trade", "request"}:
             label = "Looking for (Pokédex number or name)" if listing_type == "trade" else "Pokémon wishlist (number/name per line)"
-            self.requesting_input = discord.ui.TextInput(label=label, placeholder="1\n25\nPikachu", style=discord.TextStyle.paragraph, required=True, max_length=1000)
+            self.requesting_input = discord.ui.TextInput(label=label, placeholder="25\nNinetales | form=Alolan", style=discord.TextStyle.paragraph, required=True, max_length=1000)
         self.description_input = discord.ui.TextInput(label="Additional details (optional)", style=discord.TextStyle.paragraph, required=False, max_length=800)
         self.expiry_input = discord.ui.TextInput(label="Expires in days (1–90)", default="30", required=True, max_length=2)
         self.giveaway_hours_input = (
@@ -769,9 +786,25 @@ class CreateListingModal(discord.ui.Modal):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         module = self.cog.bot.games.get(self.game_id)
+        if not getattr(module, "trading_enabled", False):
+            await interaction.response.send_message(
+                "Trading is disabled for this game. Older games remain available for Pokédex tracking.",
+                ephemeral=True,
+            )
+            return
         try:
-            offering = await parse_bundle(self.offering_input.value, module) if self.offering_input else []
-            requesting = await parse_bundle(self.requesting_input.value, module) if self.requesting_input else []
+            resolver_module = copy.copy(module)
+            if self.dex_id:
+                selected_dex = next(
+                    (dex for dex in GAME_POKEDEXES.get(self.game_id, ()) if dex["id"] == self.dex_id),
+                    None,
+                )
+                if selected_dex is None:
+                    raise ValueError("The selected Pokédex is no longer available. Please start the listing again.")
+                resolver_module.pokedex_ids = (selected_dex["api_id"],)
+            offering = await parse_bundle(self.offering_input.value, resolver_module) if self.offering_input else []
+            requesting = await parse_bundle(self.requesting_input.value, resolver_module) if self.requesting_input else []
+            logger.info("Resolved new %s listing Pokémon: game_id=%s selected_dex_id=%s offering=%s requesting=%s", self.listing_type, self.game_id, self.dex_id, [{"species": item.get("species"), "form": item.get("form"), "form_slug": item.get("form_slug"), "pokemon_api_id": item.get("pokemon_api_id"), "image_url": item.get("image_url")} for item in offering], [{"species": item.get("species"), "form": item.get("form"), "form_slug": item.get("form_slug"), "pokemon_api_id": item.get("pokemon_api_id"), "image_url": item.get("image_url")} for item in requesting])
             self.cog.validate_bundles(self.listing_type, offering, requesting)
             days = int(self.expiry_input.value)
             if not 1 <= days <= 90:
@@ -811,8 +844,23 @@ class CreateListingModal(discord.ui.Modal):
         listing = await self.cog.listings.get_listing(listing_id)
         try:
             ping_role_id = await self.cog.get_ping_role(self.listing_type)
-            ping_content = f"<@&{ping_role_id}>" if ping_role_id else None
-            public_message = await channel.send(content=ping_content, embed=listing_embed(listing, module), view=(GiveawayView(self.cog, listing_id, interaction.user.id) if self.listing_type == "giveaway" else ListingControls(self.cog, listing_id, self.listing_type)), allowed_mentions=discord.AllowedMentions(roles=True, users=False, everyone=False))
+            wishlist_user_ids = await self.cog.get_wishlist_match_users(listing)
+            content_parts = []
+            if ping_role_id:
+                content_parts.append(f"<@&{ping_role_id}>")
+            if wishlist_user_ids:
+                mentions = ", ".join(f"<@{user_id}>" for user_id in wishlist_user_ids)
+                content_parts.append(
+                    "🔔 **Wishlist match!** " + mentions
+                    + " A Pokémon on your Looking For list is available in this listing."
+                )
+            ping_content = "\n".join(content_parts) or None
+            public_message = await channel.send(
+                content=ping_content, embed=listing_embed(listing, module),
+                view=(GiveawayView(self.cog, listing_id, interaction.user.id) if self.listing_type == "giveaway" else ListingControls(self.cog, listing_id, self.listing_type)),
+                allowed_mentions=discord.AllowedMentions(roles=True, users=True, everyone=False),
+            )
+            await self.cog.record_wishlist_notifications(listing_id, wishlist_user_ids)
         except discord.HTTPException:
             await self.cog.listings.close_listing(listing_id, interaction.user.id)
             logger.exception("Could not publish listing %s", listing_id)
@@ -851,7 +899,7 @@ class CreateListingModal(discord.ui.Modal):
 class ListingTypeButton(discord.ui.Button):
     """A visible button for one listing type; avoids the clipped select menu."""
 
-    def __init__(self, cog: "Trade", game_id: str, listing_type: str, label: str, emoji: str):
+    def __init__(self, cog: "Trade", game_id: str, listing_type: str, label: str, emoji: str, dex_id: str | None = None):
         styles = {
             "trade": discord.ButtonStyle.primary,
             "giveaway": discord.ButtonStyle.success,
@@ -868,20 +916,21 @@ class ListingTypeButton(discord.ui.Button):
         self.cog = cog
         self.game_id = game_id
         self.listing_type = listing_type
+        self.dex_id = dex_id
 
     async def callback(self, interaction: discord.Interaction) -> None:
         await interaction.response.send_modal(
-            CreateListingModal(self.cog, self.game_id, self.listing_type)
+            CreateListingModal(self.cog, self.game_id, self.listing_type, self.dex_id)
         )
 
 
 class ListingTypeView(discord.ui.View):
-    def __init__(self, cog: "Trade", game_id: str):
+    def __init__(self, cog: "Trade", game_id: str, dex_id: str | None = None):
         super().__init__(timeout=180)
-        self.add_item(ListingTypeButton(cog, game_id, "trade", "Trade", "🔁"))
-        self.add_item(ListingTypeButton(cog, game_id, "giveaway", "Giveaway", "🎁"))
-        self.add_item(ListingTypeButton(cog, game_id, "open_offer", "Open to offers", "🤝"))
-        self.add_item(ListingTypeButton(cog, game_id, "request", "Looking for", "🔎"))
+        self.add_item(ListingTypeButton(cog, game_id, "trade", "Trade", "🔁", dex_id))
+        self.add_item(ListingTypeButton(cog, game_id, "giveaway", "Giveaway", "🎁", dex_id))
+        self.add_item(ListingTypeButton(cog, game_id, "open_offer", "Open to offers", "🤝", dex_id))
+        self.add_item(ListingTypeButton(cog, game_id, "request", "Looking for", "🔎", dex_id))
 
 
 def listing_type_prompt() -> str:
@@ -904,8 +953,53 @@ class GameSelect(discord.ui.Select):
                          min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        await interaction.response.edit_message(content=listing_type_prompt(),
-                                                view=ListingTypeView(self.cog, self.values[0]))
+        # Acknowledge immediately so Discord's short component-interaction
+        # deadline is not missed if the event loop is busy.
+        await interaction.response.defer()
+        game_id = self.values[0]
+        dexes = GAME_POKEDEXES.get(game_id, ())
+        if any(dex.get("optional") for dex in dexes):
+            await interaction.edit_original_response(
+                content="Choose the Pokédex to use for number lookups in this game:",
+                view=TradingDexSelectView(self.cog, game_id, dexes),
+            )
+        else:
+            await interaction.edit_original_response(
+                content=listing_type_prompt(),
+                view=ListingTypeView(self.cog, game_id, None),
+            )
+
+
+class TradingDexSelect(discord.ui.Select):
+    def __init__(self, cog: "Trade", game_id: str, dexes: tuple[dict, ...]):
+        self.cog = cog
+        self.game_id = game_id
+        options = [
+            discord.SelectOption(
+                label=dex["name"],
+                value=dex["id"],
+                description="DLC Pokédex" if dex.get("optional") else "Base-game Pokédex",
+            )
+            for dex in dexes
+        ]
+        super().__init__(
+            placeholder="Choose base game or DLC Pokédex",
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.response.edit_message(
+            content=listing_type_prompt(),
+            view=ListingTypeView(self.cog, self.game_id, self.values[0]),
+        )
+
+
+class TradingDexSelectView(discord.ui.View):
+    def __init__(self, cog: "Trade", game_id: str, dexes: tuple[dict, ...]):
+        super().__init__(timeout=180)
+        self.add_item(TradingDexSelect(cog, game_id, dexes))
 
 
 class GameSelectView(discord.ui.View):
@@ -1006,6 +1100,56 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             raise ValueError("A listing can contain up to 25 Pokémon in each bundle.")
         if listing_type in {"giveaway", "open_offer"} and requesting:
             raise ValueError("Giveaways and open offers don't need a requested bundle.")
+
+    async def get_wishlist_match_users(self, listing: dict) -> list[int]:
+        """Return opted-in users whose wishlist matches Pokémon being offered."""
+        if listing.get("listing_type") not in {"trade", "giveaway", "open_offer"}:
+            return []
+        offered = [item["data"] for item in listing.get("items", []) if item.get("side") == "offering"]
+        if not offered:
+            return []
+        normalized_items = []
+        for item in offered:
+            slug = str(item.get("species_slug") or item.get("species") or item.get("name") or "")
+            slug = re.sub(r"[^a-z0-9]", "", slug.lower())
+            if not slug:
+                continue
+            form = re.sub(r"[^a-z0-9]", "", str(item.get("form") or "").lower())
+            normalized_items.append((slug, form))
+        if not normalized_items:
+            return []
+        async with self.bot.database.lock:
+            cursor = await self.bot.database.connection.execute(
+                "SELECT w.user_id, w.game_id, w.species_slug, w.form "
+                "FROM user_wishlist w LEFT JOIN user_profiles p ON p.user_id=w.user_id "
+                "WHERE COALESCE(p.wishlist_notifications,1)=1 "
+                "AND (w.game_id='*' OR w.game_id=?)",
+                (listing["game_id"],),
+            )
+            wishes = await cursor.fetchall()
+            cursor = await self.bot.database.connection.execute(
+                "SELECT user_id FROM wishlist_notifications WHERE listing_id=?", (listing["id"],)
+            )
+            already_notified = {int(row["user_id"]) for row in await cursor.fetchall()}
+        matched = set()
+        for wish in wishes:
+            wish_slug = re.sub(r"[^a-z0-9]", "", str(wish["species_slug"]).lower())
+            wish_form = re.sub(r"[^a-z0-9]", "", str(wish["form"] or "").lower())
+            if any(slug == wish_slug and (not wish_form or wish_form == item_form) for slug, item_form in normalized_items):
+                user_id = int(wish["user_id"])
+                if user_id not in already_notified:
+                    matched.add(user_id)
+        return sorted(matched)[:40]
+
+    async def record_wishlist_notifications(self, listing_id: str, user_ids: list[int]) -> None:
+        if not user_ids:
+            return
+        async with self.bot.database.lock:
+            await self.bot.database.connection.executemany(
+                "INSERT OR IGNORE INTO wishlist_notifications (listing_id,user_id) VALUES (?,?)",
+                [(listing_id, user_id) for user_id in user_ids],
+            )
+            await self.bot.database.connection.commit()
 
     async def migrate_alola_collection_entries(self) -> None:
         """Merge legacy island progress into each game's full Alola Pokédex."""
@@ -1628,6 +1772,10 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             await interaction.response.send_message("This bot is configured for a different server.", ephemeral=True)
             return
         enabled_games = await self.listings.get_enabled_games()
+        enabled_games = [
+            game for game in enabled_games
+            if getattr(self.bot.games.get(game["game_id"]), "trading_enabled", False)
+        ]
         if not enabled_games:
             await interaction.response.send_message(
                 "No games are enabled yet. Ask a server admin to configure games with `/trade configure-games`.",

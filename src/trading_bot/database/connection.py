@@ -75,6 +75,18 @@ class Database:
         await self.connection.execute(
             "CREATE TABLE IF NOT EXISTS trade_reports (id TEXT PRIMARY KEY, trade_id TEXT, listing_id TEXT NOT NULL, reporter_id INTEGER NOT NULL, reason TEXT NOT NULL, details TEXT, status TEXT NOT NULL DEFAULT 'open', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, resolved_at TEXT)"
         )
+        # Wishlist notifications can be disabled without deleting wishlist entries.
+        cursor = await self.connection.execute("PRAGMA table_info(user_profiles)")
+        profile_columns = {row["name"] for row in await cursor.fetchall()}
+        if "wishlist_notifications" not in profile_columns:
+            await self.connection.execute(
+                "ALTER TABLE user_profiles ADD COLUMN wishlist_notifications INTEGER NOT NULL DEFAULT 1"
+            )
+        if "wishlist_public" not in profile_columns:
+            await self.connection.execute(
+                "ALTER TABLE user_profiles ADD COLUMN wishlist_public INTEGER NOT NULL DEFAULT 1"
+            )
+
         # Phase 3 user profiles and self-managed Pokémon collection records.
         await self.connection.execute(
             "CREATE TABLE IF NOT EXISTS user_profiles ("

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from typing import Any
+import logging
 
 from trading_bot.games.base import GameModule
+
+logger = logging.getLogger(__name__)
 
 
 class PokemonModule(GameModule):
@@ -36,15 +39,37 @@ class PokemonModule(GameModule):
         number = item_data.get("dex_number")
         species = str(item_data.get("species") or item_data.get("name", "Pokémon"))
         value = str(number) if number is not None else species
-        notes = item_data.get("notes")
-        return value + (f" | {notes}" if notes else "")
+        details = []
+        if item_data.get("form"):
+            details.append(f"form={item_data['form']}")
+        if item_data.get("notes"):
+            details.append(str(item_data["notes"]))
+        return value + (" | " + " | ".join(details) if details else "")
 
     def parse_item_line(self, line: str) -> dict[str, Any]:
-        species, separator, details = line.partition("|")
-        species = species.strip().lstrip("#").strip()
+        parts = [part.strip() for part in line.split("|")]
+        species = parts[0].lstrip("#").strip()
         item: dict[str, Any] = {"species": species}
-        if separator and details.strip():
-            item["notes"] = details.strip()
+        notes = []
+        regional_forms = {
+            "alolan", "alola", "galarian", "galar", "hisuian", "hisui",
+            "paldean", "paldea",
+        }
+        for detail in parts[1:]:
+            if not detail:
+                continue
+            if detail.casefold().startswith(("form=", "form:")):
+                form = detail[5:].strip()
+                if not form:
+                    raise ValueError("Enter a form after `form=`, for example `158|Alolan`.")
+                item["form"] = form
+            elif detail.casefold() in regional_forms and not item.get("form"):
+                # Compact input is supported too: `158|Alolan`.
+                item["form"] = detail
+            else:
+                notes.append(detail)
+        if notes:
+            item["notes"] = " | ".join(notes)
         return item
 
     async def resolve_item(self, item_data: dict[str, Any]) -> dict[str, Any]:
@@ -55,6 +80,40 @@ class PokemonModule(GameModule):
             raise ValueError("Enter a Pokédex number or Pokémon name.")
         resolved = await self.api.resolve(self.pokedex_ids, query)
         resolved.update({k: v for k, v in item_data.items() if k not in resolved})
+        requested_form = str(item_data.get("form") or "").strip()
+        if requested_form:
+            form_key = requested_form.casefold().strip().replace("_", "-").replace(" ", "-")
+            form_aliases = {
+                "alolan": "alola", "alola": "alola",
+                "galarian": "galar", "galar": "galar",
+                "hisuian": "hisui", "hisui": "hisui",
+                "paldean": "paldea", "paldea": "paldea",
+            }
+            form_slug = form_aliases.get(form_key, form_key)
+            species_slug = str(resolved.get("species_slug") or query).casefold().replace(" ", "-")
+            pokemon_slug = f"{species_slug}-{form_slug}"
+            logger.info("Resolving requested Pokémon form: species=%s requested_form=%s form_slug=%s resource=%s", species_slug, requested_form, form_slug, pokemon_slug)
+            # A requested regional form must resolve to its own PokéAPI resource.
+            # Never fall back to the base species image: that silently shows the
+            # wrong Pokémon artwork while the listing text claims another form.
+            pokemon = await self.api._cached_json(
+                f"pokemon:{pokemon_slug}", f"https://pokeapi.co/api/v2/pokemon/{pokemon_slug}/"
+            )
+            sprites = pokemon.get("sprites") or {}
+            # Use the battle sprite URL keyed by the resolved form's own
+            # PokéAPI ID. Do not use the base species ID or artwork collection.
+            form_api_id = pokemon.get("id")
+            if not form_api_id:
+                raise ValueError(
+                    f"PokéAPI did not return an ID for {resolved.get('species', query)} "
+                    f"({requested_form} form)."
+                )
+            form_image = f"https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/{form_api_id}.png"
+            resolved["image_url"] = form_image
+            resolved["form"] = requested_form
+            resolved["form_slug"] = pokemon_slug
+            resolved["pokemon_api_id"] = form_api_id
+            logger.info("Resolved Pokémon form artwork: species=%s form=%s form_slug=%s pokemon_api_id=%s image_url=%s", resolved.get("species"), requested_form, pokemon_slug, form_api_id, form_image)
         return resolved
 
     def validate_item(self, item_data: dict[str, Any]) -> None:

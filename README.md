@@ -229,6 +229,12 @@ The listing owner can use **Cancel Trade** to cancel the accepted trade attempt 
 
 Members can use `/user profile` to view their community profile, `/user edit` to set a description, `/user favorite` to set favorite Pokémon/game/type, and `/user visibility` to make the profile public or private. `/user feedback` and `/user badges` show received reviews and earned badges.
 
+### Looking For wishlist and automatic match pings (v0.7.5)
+
+Members can maintain a Pokémon wishlist with `/user looking-for-add`, `/user looking-for-remove`, and `/user looking-for-list`. Add a species name and optional form; choose a game to receive matches for that game only, or leave the game blank to match any supported game. `/user wishlist-notifications` enables or disables automatic pings without removing saved wishlist entries. Wishlist entries also appear on the member's community profile.
+
+When a new Trade, Giveaway, or Open to Offers listing includes a Pokémon on a member's wishlist, PokéExchange mentions that member on the public listing post. The listing owner is excluded, game and form preferences are respected, and each member is notified at most once per listing. Looking For request listings do not trigger availability notifications.
+
 Pokémon collection progress is managed separately with `/user collection-add`, `/user collection-remove`, and `/user collection`. Entries are self-reported, keyed to a supported Pokémon game, and can be marked registered or owned. The bot does not infer ownership or Pokédex completion from trades.
 
 
