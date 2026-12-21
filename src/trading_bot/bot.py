@@ -34,6 +34,8 @@ class TradingBot(commands.Bot):
         await self.load_extension("trading_bot.extensions.general")
         await self.load_extension("trading_bot.extensions.trade")
         await self.load_extension("trading_bot.extensions.user")
+        await self.load_extension("trading_bot.extensions.menu")
+        await self.load_extension("trading_bot.extensions.server_menu")
 
         guild = discord.Object(id=self.guild_id)
         self.tree.copy_global_to(guild=guild)

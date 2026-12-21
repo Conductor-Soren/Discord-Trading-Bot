@@ -136,7 +136,12 @@ def listing_embed(listing: dict, game_module, status: str | None = None) -> disc
                 inline=True,
             )
             embed.add_field(name="Trade participants", value=f"<@{final_trade['host_id']}> ↔ <@{final_trade['other_id']}>", inline=False)
-    embed.set_footer(text=f"Listing {listing_short_id(listing['id'])} • {kind} • {current_status.title()}")
+    embed.set_footer(
+        text=(
+            f"Listing {listing_short_id(listing['id'])} • {kind} • {current_status.title()}\n"
+            "To create your own listing, use /trade create in this channel."
+        )
+    )
     return embed
 
 
@@ -1805,8 +1810,6 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             and (current.lower() in module.display_name.lower() or current.lower() in module.game_id.lower())
         ][:25]
 
-    @app_commands.command(name="configure-games", description="Choose which game modules are available on this server (staff only).")
-    @app_commands.checks.has_permissions(manage_guild=True)
     async def configure_games(self, interaction: discord.Interaction) -> None:
         modules = [m for m in self.bot.games.all() if getattr(m, "selectable", True)]
         if not modules:
@@ -1820,12 +1823,6 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             ephemeral=True,
         )
 
-    @app_commands.command(name="set-channel-mode", description="Choose shared or separate game listing channels (staff only).")
-    @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.choices(mode=[
-        app_commands.Choice(name="Shared channels for all Pokémon versions", value="shared"),
-        app_commands.Choice(name="Separate channel for each game version", value="separate"),
-    ])
     async def set_channel_mode(
         self, interaction: discord.Interaction, mode: app_commands.Choice[str]
     ) -> None:
@@ -1844,13 +1841,6 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             f"Channel mode changed to **{mode.name}**. {guidance}", ephemeral=True
         )
 
-    @app_commands.command(name="set-shared-channel", description="Set a shared listing channel for all game versions (staff only).")
-    @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.choices(channel_type=[
-        app_commands.Choice(name="Trades and open offers", value="trades"),
-        app_commands.Choice(name="Giveaways", value="giveaways"),
-        app_commands.Choice(name="Looking for / requests", value="requests"),
-    ])
     async def set_shared_channel(
         self, interaction: discord.Interaction,
         channel_type: app_commands.Choice[str],
@@ -1863,16 +1853,6 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             ephemeral=True,
         )
 
-    @app_commands.command(name="set-channel", description="Configure a game's public listing channel (staff only).")
-    @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.autocomplete(game=game_autocomplete)
-    @app_commands.choices(
-        channel_type=[
-            app_commands.Choice(name="Trades and open offers", value="trades"),
-            app_commands.Choice(name="Giveaways", value="giveaways"),
-            app_commands.Choice(name="Requests", value="requests"),
-        ],
-    )
     async def set_channel(
         self, interaction: discord.Interaction,
         game: str,
@@ -1897,14 +1877,6 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             row = await cursor.fetchone()
             return int(row[0]) if row else None
 
-    @app_commands.command(name="set-ping-role", description="Set the notification role for a listing type (staff only).")
-    @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.choices(listing_type=[
-        app_commands.Choice(name="Trade", value="trade"),
-        app_commands.Choice(name="Giveaway", value="giveaway"),
-        app_commands.Choice(name="Open to offers", value="open_offer"),
-        app_commands.Choice(name="Looking for", value="request"),
-    ])
     async def set_ping_role(self, interaction: discord.Interaction, listing_type: app_commands.Choice[str], role: discord.Role) -> None:
         async with self.bot.database.lock:
             await self.bot.database.connection.execute(
@@ -1915,22 +1887,12 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             await self.bot.database.connection.commit()
         await interaction.response.send_message(f"{listing_type.name} listings will ping {role.mention}.", ephemeral=True, allowed_mentions=discord.AllowedMentions(roles=False))
 
-    @app_commands.command(name="remove-ping-role", description="Remove the notification role for a listing type (staff only).")
-    @app_commands.checks.has_permissions(manage_guild=True)
-    @app_commands.choices(listing_type=[
-        app_commands.Choice(name="Trade", value="trade"),
-        app_commands.Choice(name="Giveaway", value="giveaway"),
-        app_commands.Choice(name="Open to offers", value="open_offer"),
-        app_commands.Choice(name="Looking for", value="request"),
-    ])
     async def remove_ping_role(self, interaction: discord.Interaction, listing_type: app_commands.Choice[str]) -> None:
         async with self.bot.database.lock:
             await self.bot.database.connection.execute("DELETE FROM listing_ping_roles WHERE listing_type = ?", (listing_type.value,))
             await self.bot.database.connection.commit()
         await interaction.response.send_message(f"Removed the {listing_type.name} notification role.", ephemeral=True)
 
-    @app_commands.command(name="set-feedback-channel", description="Set the channel where completed-trade feedback is published (staff only).")
-    @app_commands.checks.has_permissions(manage_guild=True)
     async def set_feedback_channel(self, interaction: discord.Interaction, channel: discord.TextChannel) -> None:
         async with self.bot.database.lock:
             await self.bot.database.connection.execute(
@@ -1942,8 +1904,6 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             await self.bot.database.connection.commit()
         await interaction.response.send_message(f"Trade feedback will be published in {channel.mention}.", ephemeral=True)
 
-    @app_commands.command(name="remove-feedback-channel", description="Disable public feedback-channel notifications (staff only).")
-    @app_commands.checks.has_permissions(manage_guild=True)
     async def remove_feedback_channel(self, interaction: discord.Interaction) -> None:
         async with self.bot.database.lock:
             await self.bot.database.connection.execute(
@@ -1952,8 +1912,6 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             await self.bot.database.connection.commit()
         await interaction.response.send_message("The feedback channel has been disabled. Feedback will still be stored.", ephemeral=True)
 
-    @app_commands.command(name="feedback-channel", description="Show the configured feedback channel.")
-    @app_commands.checks.has_permissions(manage_guild=True)
     async def feedback_channel(self, interaction: discord.Interaction) -> None:
         async with self.bot.database.lock:
             cursor = await self.bot.database.connection.execute(
@@ -1988,7 +1946,6 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
             await self.bot.database.connection.commit()
         await interaction.response.send_message(f"Your report has been recorded (#{report_id[:8]}). Staff can review it.", ephemeral=True)
 
-    @app_commands.command(name="my-listings", description="Show your currently open listings.")
     async def my_listings(self, interaction: discord.Interaction) -> None:
         rows = await self.listings.get_open_listings_for_owner(interaction.user.id)
         if not rows:
@@ -2277,29 +2234,12 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
                 )
                 await self.bot.database.connection.commit()
 
-    @app_commands.command(name="set-leaderboard-channel", description="Configure the PokéExchange leaderboard channel.")
-    @app_commands.checks.has_permissions(manage_guild=True)
-    async def set_leaderboard_channel(self, interaction: discord.Interaction, channel: discord.TextChannel) -> None:
-        async with self.bot.database.lock:
-            await self.bot.database.connection.execute(
-                "INSERT INTO leaderboard_settings (guild_id, channel_id) VALUES (?, ?) "
-                "ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id, "
-                "dex_message_id=NULL, trades_message_id=NULL, rating_message_id=NULL, updated_at=CURRENT_TIMESTAMP",
-                (self.bot.guild_id, channel.id),
-            )
-            await self.bot.database.connection.commit()
-        await interaction.response.send_message(
-            f"Leaderboard channel set to {channel.mention}. Publishing the three leaderboards now.",
-            ephemeral=True,
-        )
-        await self.refresh_leaderboards()
-
     @app_commands.command(name="update-leaderboards", description="Refresh all PokéExchange leaderboards immediately.")
     @app_commands.checks.has_permissions(manage_guild=True)
     async def update_leaderboards_command(self, interaction: discord.Interaction) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         if not await self._leaderboard_settings():
-            await interaction.followup.send("Configure a channel first with `/trade set-leaderboard-channel`.", ephemeral=True)
+            await interaction.followup.send("No leaderboard channel is configured for this server.", ephemeral=True)
             return
         await self.refresh_leaderboards()
         await interaction.followup.send("Leaderboard refresh requested.", ephemeral=True)

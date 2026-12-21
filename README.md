@@ -272,12 +272,11 @@ Regional subdivisions include Central/Coastal/Mountain Kalos, the four Alola isl
 
 ## PokéExchange Leaderboards (v0.7.0)
 
-Administrators can configure a dedicated leaderboard channel with
-`/trade set-leaderboard-channel channel:#leaderboards`. The bot maintains
-three Top 10 messages and refreshes them every 30 minutes:
+The bot maintains three Top 10 messages in the server's previously configured
+leaderboard channel and refreshes them every 30 minutes:
 
 - Registered regional Pokédex completion (minimum 50 registered entries).
 - Successfully completed trades (both participants receive credit).
 - Average received trade rating (minimum five reviews).
 
-Administrators can force an update with `/trade update-leaderboards`.
+Administrators can force an update with `/trade update-leaderboards` when a leaderboard channel is already configured.

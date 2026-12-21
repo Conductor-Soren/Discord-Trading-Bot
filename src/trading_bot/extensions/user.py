@@ -135,7 +135,7 @@ class WishlistPager(discord.ui.View):
         await interaction.response.edit_message(embed=self.embed(), view=self)
 
 
-class UserProfiles(commands.GroupCog, group_name="user", group_description="View and manage community profiles."):
+class UserProfiles(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
@@ -200,7 +200,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
                 "giveaway_average": giveaway_feedback["average"], "giveaway_reviews": giveaway_feedback["count"],
                 "profile": profile}
 
-    @app_commands.command(name="profile", description="View a member's community trading profile.")
     async def profile(self, interaction: discord.Interaction, member: discord.Member | None = None) -> None:
         target = member or interaction.user
         await self.ensure_user(target)
@@ -259,7 +258,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
         embed.add_field(name="Badges", value=" • ".join(badges) if badges else "No badges earned yet", inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=(target.id == interaction.user.id))
 
-    @app_commands.command(name="edit", description="Edit your profile description.")
     async def edit(self, interaction: discord.Interaction) -> None:
         await self.ensure_user(interaction.user)
         async with self.bot.database.lock:
@@ -267,7 +265,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
             row = await cur.fetchone()
         await interaction.response.send_modal(ProfileEditModal(self, row["description"] if row else ""))
 
-    @app_commands.command(name="visibility", description="Choose whether other members can view your profile.")
     async def visibility(self, interaction: discord.Interaction, public: bool) -> None:
         await self.ensure_user(interaction.user)
         async with self.bot.database.lock:
@@ -280,8 +277,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
         state = "public" if public else "private"
         await interaction.response.send_message(f"Your profile is now **{state}**.", ephemeral=True)
 
-    @app_commands.command(name="favorite", description="Set your favorite Pokémon, game, and type.")
-    @app_commands.describe(pokemon="Favorite Pokémon", game="Favorite Pokémon game", pokemon_type="Favorite Pokémon type")
     async def favorite(self, interaction: discord.Interaction, pokemon: str | None = None, game: str | None = None, pokemon_type: str | None = None) -> None:
         await self.ensure_user(interaction.user)
         async with self.bot.database.lock:
@@ -308,13 +303,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
             raise ValueError(f"Unknown Pokédex '{dex_key}'. Available for this game: {available}.")
         return dexes[0]
 
-    @app_commands.command(name="looking-for-add", description="Add a Pokémon to your Looking For wishlist.")
-    @app_commands.describe(
-        pokemon="Names or Dex numbers/ranges; add |Form, e.g. 158|Alolan or Ninetales|Alolan",
-        game="Leave blank to accept matches from any supported game",
-        dex="Optional regional or DLC Pokédex; numeric entries use this Dex's numbering",
-    )
-    @app_commands.autocomplete(game=trading_game_autocomplete, dex=wishlist_dex_autocomplete)
     async def looking_for_add(
         self, interaction: discord.Interaction, pokemon: str,
         game: str | None = None, dex: str | None = None,
@@ -390,9 +378,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
             ephemeral=True,
         )
 
-    @app_commands.command(name="looking-for-remove", description="Remove a Pokémon from your Looking For wishlist.")
-    @app_commands.describe(pokemon="Pokémon species name", game="Game scope; leave blank to remove the any-game entry")
-    @app_commands.autocomplete(game=trading_game_autocomplete)
     async def looking_for_remove(
         self, interaction: discord.Interaction, pokemon: str,
         game: str | None = None,
@@ -417,9 +402,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
         message = "Removed that Pokémon from your Looking For list." if removed else "I couldn't find that Pokémon entry on your Looking For list."
         await interaction.followup.send(message, ephemeral=True)
 
-    @app_commands.command(name="looking-for-list", description="Browse a trainer's Looking For wishlist.")
-    @app_commands.describe(user="Optional trainer; leave blank for your own list", game="Trading game", dex="Optional regional or DLC Pokédex")
-    @app_commands.autocomplete(game=trading_game_autocomplete, dex=wishlist_dex_autocomplete)
     async def looking_for_list(self, interaction: discord.Interaction, game: str,
                                user: discord.Member | None = None, dex: str | None = None) -> None:
         target = user or interaction.user
@@ -472,8 +454,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
         pager = WishlistPager(interaction.user.id, f"{target.display_name}'s Looking For List · {module.display_name} · {dex_name}", entries)
         await interaction.response.send_message(embed=pager.embed(), view=pager, ephemeral=(target.id == interaction.user.id))
 
-    @app_commands.command(name="wishlist-visibility", description="Set whether other trainers can view your Looking For list.")
-    @app_commands.choices(visibility=[app_commands.Choice(name="Public", value="public"), app_commands.Choice(name="Private", value="private")])
     async def wishlist_visibility(self, interaction: discord.Interaction, visibility: app_commands.Choice[str]) -> None:
         await self.ensure_user(interaction.user)
         value = int(visibility.value == "public")
@@ -484,7 +464,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
             await self.bot.database.connection.commit()
         await interaction.response.send_message(f"Your Looking For list is now **{visibility.value}**.", ephemeral=True)
 
-    @app_commands.command(name="wishlist-notifications", description="Turn automatic Looking For match pings on or off.")
     async def wishlist_notifications(self, interaction: discord.Interaction, enabled: bool) -> None:
         await self.ensure_user(interaction.user)
         async with self.bot.database.lock:
@@ -496,8 +475,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
         state = "on" if enabled else "off"
         await interaction.response.send_message(f"Automatic Looking For notifications are now **{state}**. Your wishlist entries are unchanged.", ephemeral=True)
 
-    @app_commands.command(name="collection-dexes", description="List the Pokédexes available for a game.")
-    @app_commands.autocomplete(game=game_autocomplete)
     async def collection_dexes(self, interaction: discord.Interaction, game: str) -> None:
         module = self.bot.games.get(game)
         if module is None:
@@ -517,10 +494,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
             ephemeral=True,
         )
 
-    @app_commands.command(name="collection-add", description="Add Pokémon by number, list, or range.")
-    @app_commands.autocomplete(game=game_autocomplete)
-    @app_commands.choices(status=[app_commands.Choice(name="Registered in Pokédex", value="registered"), app_commands.Choice(name="Owned", value="owned")])
-    @app_commands.describe(dex="Pokédex ID from /user collection-dexes; defaults to the first regional Pokédex.")
     async def collection_add(self, interaction: discord.Interaction, game: str,
                              numbers: str, status: app_commands.Choice[str], shiny: bool = False,
                              dex: str | None = None) -> None:
@@ -561,10 +534,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
             ephemeral=True,
         )
 
-    @app_commands.command(name="collection-remove", description="Remove a Pokémon from a selected Pokédex.")
-    @app_commands.autocomplete(game=game_autocomplete)
-    @app_commands.choices(status=[app_commands.Choice(name="Registered in Pokédex", value="registered"), app_commands.Choice(name="Owned", value="owned")])
-    @app_commands.describe(dex="Pokédex ID from /user collection-dexes; defaults to the first regional Pokédex.")
     async def collection_remove(self, interaction: discord.Interaction, game: str,
                                 national_dex_number: app_commands.Range[int, 1, 2000],
                                 status: app_commands.Choice[str], dex: str | None = None) -> None:
@@ -584,9 +553,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
             ephemeral=True,
         )
 
-    @app_commands.command(name="collection", description="View your Pokémon collection progress.")
-    @app_commands.autocomplete(game=game_autocomplete)
-    @app_commands.describe(dex="Optional Pokédex ID from /user collection-dexes.")
     async def collection(self, interaction: discord.Interaction, game: str | None = None,
                          dex: str | None = None) -> None:
         query = "SELECT game_id,dex_id,dex_name,status,COUNT(*) AS total FROM pokemon_collection_dex_entries WHERE user_id=?"
@@ -671,7 +637,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
         else:
             await interaction.response.send_message(embeds=embeds, ephemeral=True)
 
-    @app_commands.command(name="feedback", description="View feedback members have left for you.")
     async def feedback(self, interaction: discord.Interaction, member: discord.Member | None = None) -> None:
         target = member or interaction.user
         async with self.bot.database.lock:
@@ -688,7 +653,6 @@ class UserProfiles(commands.GroupCog, group_name="user", group_description="View
             embed.add_field(name=f"{index}. {stars}", value=(row["comment"] or "No written comment")[:900], inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @app_commands.command(name="badges", description="View your earned community badges.")
     async def badges(self, interaction: discord.Interaction, member: discord.Member | None = None) -> None:
         target = member or interaction.user
         data = await self.stats(target.id)

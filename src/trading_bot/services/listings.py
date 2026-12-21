@@ -313,14 +313,24 @@ class ListingService:
                 await self.connection.commit()
             return rows
 
-    async def get_open_listings_for_owner(self, owner_id: int, limit: int = 10) -> list[dict[str, Any]]:
+    async def get_open_listings_for_owner(
+        self, owner_id: int, limit: int = 25, offset: int = 0
+    ) -> list[dict[str, Any]]:
         async with self.database.lock:
             cursor = await self.connection.execute(
                 "SELECT id, game_id, listing_type, title, created_at FROM listings "
-                "WHERE owner_id = ? AND status = 'open' ORDER BY created_at DESC LIMIT ?",
-                (owner_id, limit),
+                "WHERE owner_id = ? AND status = 'open' ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                (owner_id, limit, offset),
             )
             return [dict(row) for row in await cursor.fetchall()]
+
+    async def count_open_listings_for_owner(self, owner_id: int) -> int:
+        async with self.database.lock:
+            cursor = await self.connection.execute(
+                "SELECT COUNT(*) FROM listings WHERE owner_id = ? AND status = 'open'", (owner_id,)
+            )
+            row = await cursor.fetchone()
+            return int(row[0]) if row else 0
 
     async def create_giveaway(self, listing_id: str, entries_close_at: datetime) -> None:
         async with self.database.lock:
