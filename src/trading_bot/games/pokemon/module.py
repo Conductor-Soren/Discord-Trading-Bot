@@ -100,15 +100,18 @@ class PokemonModule(GameModule):
                 f"pokemon:{pokemon_slug}", f"https://pokeapi.co/api/v2/pokemon/{pokemon_slug}/"
             )
             sprites = pokemon.get("sprites") or {}
-            # Use the battle sprite URL keyed by the resolved form's own
-            # PokéAPI ID. Do not use the base species ID or artwork collection.
-            form_api_id = pokemon.get("id")
-            if not form_api_id:
+            other_sprites = sprites.get("other") or {}
+            home_sprites = other_sprites.get("home") or {}
+            artwork = other_sprites.get("official-artwork") or {}
+            # Prefer the HOME render for the exact resolved regional form.
+            # Some forms lack HOME artwork, so retain the normal artwork/sprite fallbacks.
+            form_image = home_sprites.get("front_default") or artwork.get("front_default") or sprites.get("front_default")
+            if not form_image:
                 raise ValueError(
-                    f"PokéAPI did not return an ID for {resolved.get('species', query)} "
+                    f"PokéAPI did not provide artwork for {resolved.get('species', query)} "
                     f"({requested_form} form)."
                 )
-            form_image = f"https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/{form_api_id}.png"
+            form_api_id = pokemon.get("id")
             resolved["image_url"] = form_image
             resolved["form"] = requested_form
             resolved["form_slug"] = pokemon_slug

@@ -29,6 +29,8 @@ class Database:
         columns = {row["name"] for row in await cursor.fetchall()}
         if "discord_channel_id" not in columns:
             await self.connection.execute("ALTER TABLE listings ADD COLUMN discord_channel_id INTEGER")
+        if "dex_id" not in columns:
+            await self.connection.execute("ALTER TABLE listings ADD COLUMN dex_id TEXT")
 
         # Phase 3 migration: connect each offer to its recipient and optional parent
         # so counteroffers form a traceable negotiation chain. Existing legacy rows

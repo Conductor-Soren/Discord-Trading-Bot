@@ -150,6 +150,7 @@ class ListingService:
         description: str,
         offering: list[dict[str, Any]],
         requesting: list[dict[str, Any]],
+        dex_id: str | None = None,
         expires_at: datetime,
     ) -> None:
         async with self.database.lock:
@@ -161,9 +162,9 @@ class ListingService:
             )
             await self.connection.execute(
                 """INSERT INTO listings
-                (id, game_id, owner_id, listing_type, status, title, description, expires_at)
-                VALUES (?, ?, ?, ?, 'open', ?, ?, ?)""",
-                (listing_id, game_id, owner_id, listing_type, title, description,
+                (id, game_id, owner_id, listing_type, status, title, description, dex_id, expires_at)
+                VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?)""",
+                (listing_id, game_id, owner_id, listing_type, title, description, dex_id,
                  expires_at.astimezone(timezone.utc).isoformat()),
             )
             for side, items in (("offering", offering), ("requesting", requesting)):

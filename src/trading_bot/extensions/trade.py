@@ -38,6 +38,22 @@ async def parse_bundle(raw: str, game_module) -> list[dict]:
     return items
 
 
+def listing_resolver_module(game_module, listing: dict):
+    """Return a resolver pinned to the Pokédex saved on this listing."""
+    resolver_module = copy.copy(game_module)
+    dex_id = listing.get("dex_id")
+    if not dex_id:
+        return resolver_module
+    selected_dex = next(
+        (dex for dex in GAME_POKEDEXES.get(listing.get("game_id"), ()) if dex["id"] == dex_id),
+        None,
+    )
+    if selected_dex is None:
+        raise ValueError("This listing's Pokédex is no longer available. Please contact a server administrator.")
+    resolver_module.pokedex_ids = (selected_dex["api_id"],)
+    return resolver_module
+
+
 def listing_short_id(listing_id: str) -> str:
     return listing_id[:8].upper()
 
@@ -45,10 +61,10 @@ def listing_short_id(listing_id: str) -> str:
 def format_thread_name(title: str, participant_name: str) -> str:
     clean_title = " ".join(title.split()) or "Untitled listing"
     clean_name = " ".join(participant_name.split()) or "Unknown member"
-    suffix = f" | {clean_name}"
-    if len(suffix) >= 100:
-        return suffix[-100:]
-    return f"{clean_title[:100 - len(suffix)]}{suffix}"
+    prefix = f"{clean_name} | "
+    if len(prefix) >= 100:
+        return prefix[:100].rstrip(" |")
+    return f"{prefix}{clean_title[:100 - len(prefix)]}"
 
 
 def format_management_thread_name(title: str, poster_display_name: str) -> str:
@@ -89,14 +105,22 @@ def listing_embed(listing: dict, game_module, status: str | None = None) -> disc
         x["data"] for x in listing["items"]
         if x["data"].get("image_url")
     ]
-    thumbnail_pokemon = next(
+    featured_pokemon = next(
         (item for item in image_items if item.get("form") or item.get("form_slug")),
         image_items[0] if image_items else None,
     )
-    if thumbnail_pokemon:
-        logger.info("Rendering listing thumbnail: listing_id=%s species=%s form=%s form_slug=%s pokemon_api_id=%s image_url=%s", listing.get("id"), thumbnail_pokemon.get("species"), thumbnail_pokemon.get("form"), thumbnail_pokemon.get("form_slug"), thumbnail_pokemon.get("pokemon_api_id"), thumbnail_pokemon["image_url"])
-        embed.set_thumbnail(url=thumbnail_pokemon["image_url"])
-    embed.add_field(name="Game", value=listing["game_name"], inline=True)
+    if featured_pokemon:
+        logger.info("Rendering listing image: listing_id=%s species=%s form=%s form_slug=%s pokemon_api_id=%s image_url=%s", listing.get("id"), featured_pokemon.get("species"), featured_pokemon.get("form"), featured_pokemon.get("form_slug"), featured_pokemon.get("pokemon_api_id"), featured_pokemon["image_url"])
+        embed.set_thumbnail(url=featured_pokemon["image_url"])
+    dex_id = listing.get("dex_id")
+    dex_label = None
+    if dex_id:
+        dex_label = next(
+            (dex["name"] for dex in GAME_POKEDEXES.get(listing.get("game_id"), ()) if dex["id"] == dex_id),
+            None,
+        )
+    game_label = f"{listing['game_name']} · {dex_label}" if dex_label else listing["game_name"]
+    embed.add_field(name="Game", value=game_label, inline=True)
     embed.add_field(name="Posted by", value=f"<@{listing['owner_id']}>", inline=True)
     current_status = status or listing["status"]
     expires = listing.get("expires_at")
@@ -150,7 +174,8 @@ class ListingEditModal(discord.ui.Modal):
         super().__init__(title=f"Edit listing {listing_short_id(listing['id'])}")
         self.cog = cog
         self.listing = listing
-        self.game_module = game_module
+        self.game_module = listing_resolver_module(game_module, listing)
+        game_module = self.game_module
         offered = [game_module.serialize_item_line(x["data"]) for x in listing["items"] if x["side"] == "offering"]
         requested = [game_module.serialize_item_line(x["data"]) for x in listing["items"] if x["side"] == "requesting"]
         self.title_input = discord.ui.TextInput(label="Listing title", default=listing.get("title") or "", required=False, max_length=100)
@@ -326,7 +351,7 @@ class OfferModal(discord.ui.Modal):
         super().__init__(title=title)
         self.cog = cog
         self.listing = listing
-        self.game_module = game_module
+        self.game_module = listing_resolver_module(game_module, listing)
         self.parent_offer_id = parent_offer_id
         self.response_mode = response_mode
         self.offering_input = None
@@ -422,7 +447,7 @@ class OfferActionView(discord.ui.View):
                 await interaction.response.send_modal(OfferModal(self.cog, {
                     "id": offer["listing_id"], "title": listing["title"],
                     "game_id": listing["game_id"], "game_name": self.cog.bot.games.get(listing["game_id"]).display_name,
-                    "listing_type": "trade", "status": "open",
+                    "listing_type": "trade", "status": "open", "dex_id": listing.get("dex_id"),
                 }, module, parent_offer_id=offer["id"]))
                 return
             await interaction.response.defer(ephemeral=True, thinking=True)
@@ -840,7 +865,8 @@ class CreateListingModal(discord.ui.Modal):
         await self.cog.listings.create_listing(
             listing_id=listing_id, game_id=self.game_id, owner_id=interaction.user.id, username=interaction.user.name,
             listing_type=self.listing_type, title=title, description=self.description_input.value.strip(),
-            offering=offering, requesting=requesting, expires_at=datetime.now(timezone.utc) + timedelta(days=days),
+            offering=offering, requesting=requesting, dex_id=self.dex_id,
+            expires_at=datetime.now(timezone.utc) + timedelta(days=days),
         )
         if self.listing_type == "giveaway":
             await self.cog.listings.create_giveaway(
@@ -1870,9 +1896,11 @@ class Trade(commands.GroupCog, group_name="trade", group_description="Create and
         )
 
     async def get_ping_role(self, listing_type: str) -> int | None:
+        # Normal Trades and Open to Offers share the Trading notification role.
+        role_category = {"open_offer": "trade"}.get(listing_type, listing_type)
         async with self.bot.database.lock:
             cursor = await self.bot.database.connection.execute(
-                "SELECT role_id FROM listing_ping_roles WHERE listing_type = ?", (listing_type,)
+                "SELECT role_id FROM listing_ping_roles WHERE listing_type = ?", (role_category,)
             )
             row = await cursor.fetchone()
             return int(row[0]) if row else None

@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS listings (
     ),
     title TEXT,
     description TEXT,
+    dex_id TEXT,
     discord_channel_id INTEGER,
     discord_message_id INTEGER,
     discord_thread_id INTEGER,

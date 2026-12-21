@@ -16,6 +16,11 @@ CHANNEL_TYPES = [
     ("Giveaways", "giveaways"),
     ("Looking for / requests", "requests"),
 ]
+PING_ROLE_CATEGORIES = [
+    ("Trading (Normal Trades + Open to Offers)", "trade"),
+    ("Giveaways", "giveaway"),
+    ("Requesting (Looking For)", "request"),
+]
 
 
 class OwnedServerView(discord.ui.View):
@@ -91,7 +96,7 @@ class ServerMenuView(OwnedServerView):
 
     @discord.ui.button(label="Notifications & Feedback", emoji="🔔", style=discord.ButtonStyle.secondary, row=1)
     async def notifications(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(embed=discord.Embed(title="Notifications & Feedback", description="Configure notification roles for each listing type and choose where completed-trade feedback is published.", colour=discord.Colour.blurple()), view=NotificationSettingsView(self.owner_id, self.cog))
+        await interaction.response.edit_message(embed=discord.Embed(title="Notifications & Feedback", description="Configure notification roles for Trading, Giveaways, and Requesting, and choose where completed-trade feedback is published.", colour=discord.Colour.blurple()), view=NotificationSettingsView(self.owner_id, self.cog))
 
     @discord.ui.button(label="Close", emoji="✖️", style=discord.ButtonStyle.danger, row=1)
     async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -199,7 +204,7 @@ class ChannelSettingsView(OwnedServerView):
 class ListingTypeSelect(discord.ui.Select):
     def __init__(self, view: "NotificationSettingsView"):
         super().__init__(placeholder="Choose listing type for ping role", min_values=1, max_values=1, row=0,
-                         options=[discord.SelectOption(label=n, value=v) for n, v in LISTING_TYPES])
+                         options=[discord.SelectOption(label=n, value=v) for n, v in PING_ROLE_CATEGORIES])
         self.parent_view = view
 
     async def callback(self, interaction: discord.Interaction):
@@ -294,8 +299,8 @@ class NotificationSettingsView(OwnedServerView):
 
     def embed(self):
         description = (
-            f"**Ping role category:** {self.listing_type.replace('_', ' ').title()}\n\n"
-            "Select a role to save it for this listing type, or select a text channel to set the feedback destination. Changes save immediately."
+            f"**Ping role category:** {dict((value, label) for label, value in PING_ROLE_CATEGORIES)[self.listing_type]}\n\n"
+            "Trading roles apply to both Normal Trades and Open to Offers. Requesting roles apply to Looking For listings. Select a role to save it, or select a text channel to set the feedback destination. Changes save immediately."
         )
         return discord.Embed(title="Notifications & Feedback", description=description, colour=discord.Colour.blurple())
 

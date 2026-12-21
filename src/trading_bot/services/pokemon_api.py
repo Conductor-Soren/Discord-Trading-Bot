@@ -94,8 +94,11 @@ class PokemonAPI:
         species = entry["pokemon_species"]["name"]
         pokemon = await self._cached_json(f"pokemon:{species}", f"{BASE_URL}/pokemon/{species}/")
         sprites = pokemon.get("sprites") or {}
-        artwork = (sprites.get("other") or {}).get("official-artwork") or {}
-        image_url = artwork.get("front_default") or sprites.get("front_default")
+        other_sprites = sprites.get("other") or {}
+        home_sprites = other_sprites.get("home") or {}
+        artwork = other_sprites.get("official-artwork") or {}
+        # Prefer the Pokémon HOME render, then fall back when an entry has no HOME art.
+        image_url = home_sprites.get("front_default") or artwork.get("front_default") or sprites.get("front_default")
         return {
             "species": species.replace("-", " ").title(),
             "species_slug": species,
